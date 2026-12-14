@@ -73,6 +73,10 @@ class EdgeLinkInCallService : InCallService() {
 
         fun hasOngoingCall(): Boolean =
             EdgeLinkInCallCallStore.hasOngoingCall()
+
+        /** A SIM call (per [PhoneCallReportPolicy]) is in STATE_ACTIVE. */
+        fun hasActiveCall(): Boolean =
+            EdgeLinkInCallCallStore.hasActiveReportableCall()
     }
 }
 
@@ -249,6 +253,13 @@ private object EdgeLinkInCallCallStore {
                 else -> false
             }
         }
+    }
+
+    fun hasActiveReportableCall(): Boolean {
+        val snapshot = synchronized(lock) {
+            calls.entries.filter { it.value.reportable }.map { it.key }
+        }
+        return snapshot.any { it.state == Call.STATE_ACTIVE }
     }
 
     private fun activeCall(): Call? {

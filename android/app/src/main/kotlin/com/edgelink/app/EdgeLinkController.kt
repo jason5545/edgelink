@@ -67,6 +67,7 @@ import com.edgelink.core.PhoneActionBody
 import com.edgelink.core.PhoneActionResultBody
 import com.edgelink.core.PhoneCallStatusBody
 import com.edgelink.core.PhoneRelayMediaBody
+import com.edgelink.core.PhoneRelayPcm
 import com.edgelink.core.PhotoAckBody
 import com.edgelink.core.PhotoBeginBody
 import com.edgelink.core.PhotoChunkBody
@@ -221,7 +222,22 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
         }
     }
     private var photoMediaChangeJob: Job? = null
-    private val phoneCallController = AndroidPhoneCallController(appContext)
+    private val phoneCallController = AndroidPhoneCallController(appContext) { callAudioBackend }
+
+    // Call-audio backend for the current relay session: decided when the Mac
+    // starts one (dial/answer). XIAOMI_MILINK keeps the original
+    // AndroidCallRelayBridge path untouched; AOSP_TELEPHONY uses the root
+    // Shizuku engine through genericCallAudio.
+    @Volatile
+    private var callAudioBackend: CallAudioBackend = CallAudioBackend.NONE
+    private val genericCallAudio by lazy {
+        GenericCallAudioSession(
+            engine = ShizukuCallAudioEngine(appContext),
+            scope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+            sendMedia = { media -> sendCallAudioMedia(media) },
+            log = EdgeLinkLog::info
+        )
+    }
     private val miLinkCommandBridge = AndroidMiLinkCommandBridge(
         appContext,
         onMirrorCloudBridgeRequested = { request ->
@@ -300,16 +316,28 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
             closeMirrorTurnSession("screen_stop")
         },
         onMiLinkCommandResult = { _, _ -> },
-        onPhoneActionReceived = { body ->
+        onPhoneActionReceived = { body, original ->
             if (body.action == "dial" || body.action == "answer") {
-                refreshTurnCredentials("phone_action_${body.action}")
-                startCallRelayBridge(body, reason = "phone_action_received_${body.action}")
+                callAudioBackend = CallAudioBackend.detect(appContext)
+                EdgeLinkLog.info(
+                    "callaudio.android.backend_selected backend=${callAudioBackend.wireName} action=${body.action}"
+                )
+                if (callAudioBackend == CallAudioBackend.XIAOMI_MILINK) {
+                    refreshTurnCredentials("phone_action_${body.action}")
+                    startCallRelayBridge(body, reason = "phone_action_received_${body.action}")
+                } else {
+                    // The generic backend's PCM always rides the secure
+                    // channel (itself LAN or relay), so it keeps the Mac's
+                    // relaySessionId even when the Xiaomi LAN route drops it.
+                    armGenericCallAudio(original, reason = "phone_action_received_${body.action}")
+                }
             }
             if (body.action == "hangup") {
                 phoneRelayCallSessionActive = false
                 pendingCallRelayBridgeJob?.cancel()
                 pendingCallRelayBridgeJob = null
                 AndroidCallRelayBridge.stop("phone_action_hangup")
+                disarmGenericCallAudio("phone_action_hangup")
             }
         },
         onPhoneActionResult = { body, result ->
@@ -317,7 +345,11 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
             sendEnvelope(EnvelopeTypes.PHONE_ACTION_RESULT, result)
         },
         onPhoneRelayMedia = { body ->
-            AndroidCallRelayBridge.handleMedia(body)
+            if (body.kind == PhoneRelayPcm.KIND) {
+                genericCallAudio.onUplinkMedia(body)
+            } else {
+                AndroidCallRelayBridge.handleMedia(body)
+            }
         },
         onMacSleep = {
             handleMacSleep()
@@ -553,6 +585,7 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
         pendingCallRelayBridgeJob = null
         latestTurnCredentials = null
         closeMirrorTurnSession("shutdown")
+        notifyCallAudioChannelLost("shutdown")
         session?.close()
         scope.cancel()
     }
@@ -562,12 +595,15 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
             "dial", "answer" -> {
                 if (result.success) {
                     phoneRelayCallSessionActive = true
-                    scheduleCallRelayBridgeStart(body)
+                    if (callAudioBackend == CallAudioBackend.XIAOMI_MILINK) {
+                        scheduleCallRelayBridgeStart(body)
+                    }
                 } else {
                     phoneRelayCallSessionActive = false
                     pendingCallRelayBridgeJob?.cancel()
                     pendingCallRelayBridgeJob = null
                     AndroidCallRelayBridge.stop("phone_action_failed_${body.action}")
+                    disarmGenericCallAudio("phone_action_failed_${body.action}")
                 }
             }
             "hangup" -> {
@@ -575,8 +611,46 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
                 pendingCallRelayBridgeJob?.cancel()
                 pendingCallRelayBridgeJob = null
                 AndroidCallRelayBridge.stop("phone_action_hangup_result")
+                disarmGenericCallAudio("phone_action_hangup_result")
             }
         }
+    }
+
+    private fun armGenericCallAudio(body: PhoneActionBody, reason: String) {
+        val sessionId = body.relaySessionId?.trim()?.takeIf { it.isNotEmpty() }
+        if (callAudioBackend != CallAudioBackend.AOSP_TELEPHONY || sessionId == null) {
+            EdgeLinkLog.info(
+                "callaudio.android.arm_skipped backend=${callAudioBackend.wireName} " +
+                    "hasSession=${sessionId != null} reason=$reason"
+            )
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            genericCallAudio.arm(sessionId, reason)
+            genericCallAudio.onCallActiveChanged(EdgeLinkInCallService.hasActiveCall())
+        }
+    }
+
+    private fun disarmGenericCallAudio(reason: String) {
+        if (callAudioBackend != CallAudioBackend.AOSP_TELEPHONY) {
+            return
+        }
+        scope.launch(Dispatchers.IO) { genericCallAudio.disarm(reason) }
+    }
+
+    // Secure channel gone (relay drop, manual disconnect, reconnect, Mac
+    // sleep): the generic backend stops the uplink immediately and leaves the
+    // call to the user. The Xiaomi path keeps its own behaviour.
+    private fun notifyCallAudioChannelLost(reason: String) {
+        if (callAudioBackend != CallAudioBackend.AOSP_TELEPHONY) {
+            return
+        }
+        scope.launch(Dispatchers.IO) { genericCallAudio.onSecureChannelLost(reason) }
+    }
+
+    private suspend fun sendCallAudioMedia(media: PhoneRelayMediaBody) {
+        val activeSession = session ?: return
+        activeSession.sendPlaintext(EnvelopeCodec.encode(EnvelopeTypes.PHONE_RELAY_MEDIA, media))
     }
 
     private fun handleInCallServiceCallsIdle(reason: String) {
@@ -588,6 +662,7 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
         pendingCallRelayBridgeJob?.cancel()
         pendingCallRelayBridgeJob = null
         AndroidCallRelayBridge.stop("incall_service_idle_$reason")
+        disarmGenericCallAudio("incall_service_idle_$reason")
         val result = PhoneActionResultBody(
             requestId = "remote-ended-${SystemClock.elapsedRealtime()}",
             action = "hangup",
@@ -599,6 +674,10 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
     }
 
     private fun handlePhoneCallStatus(status: PhoneCallStatusBody) {
+        if (callAudioBackend == CallAudioBackend.AOSP_TELEPHONY) {
+            val active = EdgeLinkInCallService.hasActiveCall()
+            scope.launch(Dispatchers.IO) { genericCallAudio.onCallActiveChanged(active) }
+        }
         EdgeLinkLog.info(
             "phone.android.call_status_out callId=${status.callId} state=${status.state} " +
                 "direction=${status.direction ?: "unknown"} canAnswer=${status.canAnswer} reason=${status.reason}"
@@ -834,6 +913,7 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
         turnCredentialJob?.cancel()
         turnCredentialJob = null
         latestTurnCredentials = null
+        notifyCallAudioChannelLost("manual_disconnect")
         session?.close()
         session = null
         lyraRelayBridge.stop()
@@ -1701,6 +1781,7 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
         AndroidMiLinkMirrorMediaBridge.stop("connection_restart")
         closeMirrorTurnSession("connection_restart")
         screenSession.stop()
+        notifyCallAudioChannelLost("connection_restart_$reason")
         session?.close()
         session = null
         lyraRelayBridge.stop()
@@ -1886,6 +1967,7 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
                 }
                 EdgeLinkLog.error("relay.android.disconnected hostId=${peer.deviceId} clientId=${identity.deviceId}", error)
                 session = null
+                notifyCallAudioChannelLost("relay_disconnected")
                 // Keep the local mirror bridge and keeper alive across relay
                 // reconnects: they own the local RTSP session to the Xiaomi
                 // capture source, and tearing it down wedges the encoder
@@ -2114,6 +2196,7 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
     private fun handleMacSleep() {
         EdgeLinkLog.info("relay.android.mac_sleep_received")
         macSleepSuppressed = true
+        notifyCallAudioChannelLost("mac_sleep")
         session?.close()
         stateFlow.update {
             it.copy(
@@ -2436,7 +2519,8 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
                 clipboardBlob = true,
                 photoSync = stateFlow.value.photoSyncEnabled,
                 mirrorTurnDataChannel = true,
-                deviceName = identity.name
+                deviceName = identity.name,
+                callAudioBackend = CallAudioBackend.detect(appContext).wireName
             )
         )
         sendEnvelope(EnvelopeTypes.CLIPBOARD_HISTORY_REQUEST, ClipboardHistoryRequestBody(limit = 50))
@@ -2948,7 +3032,8 @@ private class AndroidCommandDispatcher(
     private val onScreenStopReceived: () -> Unit = {},
     private val onMirrorTurnSessionStop: () -> Unit = {},
     private val onMiLinkCommandResult: (MiLinkCommandBody, MiLinkCommandResultBody) -> Unit,
-    private val onPhoneActionReceived: (PhoneActionBody) -> Unit,
+    /** (routed body, body as the Mac sent it). The Xiaomi LAN route strips relaySessionId. */
+    private val onPhoneActionReceived: (PhoneActionBody, PhoneActionBody) -> Unit,
     private val onPhoneActionResult: (PhoneActionBody, PhoneActionResultBody) -> Unit,
     private val onPhoneRelayMedia: suspend (PhoneRelayMediaBody) -> Unit,
     private val onMacSleep: () -> Unit,
@@ -3115,7 +3200,7 @@ private class AndroidCommandDispatcher(
             EnvelopeTypes.PHONE_ACTION -> {
                 val envelope = EnvelopeCodec.decode<PhoneActionBody>(plaintext)
                 val routedBody = LANTransport.preferLAN(envelope.b)
-                onPhoneActionReceived(routedBody)
+                onPhoneActionReceived(routedBody, envelope.b)
                 val result = phoneCallController.handle(routedBody)
                 onPhoneActionResult(routedBody, result)
                 null

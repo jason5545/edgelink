@@ -1,0 +1,24 @@
+{
+  "version": 1,
+  "description": "phone.relay.media kind=pcm (generic AOSP call audio). PCM s16le 16 kHz mono; samples [0, 1, -1, 32767]. Kotlin (PhoneRelayPcmTest) and Swift (PhoneRelayPCMFrameTests) embed this body verbatim.",
+  "samples": [0, 1, -1, 32767],
+  "pcmHex": "00000100ffffff7f",
+  "body": {
+    "sessionId": "s-1",
+    "direction": "android_to_mac",
+    "kind": "pcm",
+    "codec": "pcm_s16le",
+    "sampleRate": 16000,
+    "channels": 1,
+    "dataBase64": "AAABAP///38=",
+    "bytes": 8,
+    "sequence": 1,
+    "ts": 1765700000000
+  },
+  "rejected": [
+    {"why": "wrong sampleRate", "patch": {"sampleRate": 8000}},
+    {"why": "odd byte length", "patch": {"dataBase64": "AAAB", "bytes": 3}},
+    {"why": "bytes mismatch", "patch": {"bytes": 6}},
+    {"why": "unknown codec", "patch": {"codec": "opus"}}
+  ]
+}

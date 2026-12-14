@@ -12,7 +12,10 @@ private const val PHONE_ACTION_ANSWER = "answer"
 private const val PHONE_ACTION_HANGUP = "hangup"
 private const val PHONE_ACTION_DTMF = "dtmf"
 
-class AndroidPhoneCallController(context: Context) {
+class AndroidPhoneCallController(
+    context: Context,
+    private val callAudioBackend: () -> CallAudioBackend = { CallAudioBackend.XIAOMI_MILINK }
+) {
     private val appContext = context.applicationContext
 
     /** 連續 dtmf action 依到達順序 FIFO 執行；dial/answer/hangup 不走這把鎖。 */
@@ -65,7 +68,12 @@ class AndroidPhoneCallController(context: Context) {
             // runs the call as a plain local call (EARPIECE + local mic
             // while our MirrorCall media streams in parallel — live
             // 2026-09-05 19:04 "兩邊都出聲").
-            AndroidShizukuSupport.placePhoneCall(appContext, telUri, body.peerDeviceId)
+            // The Xiaomi relay extras only mean something to TeleService on
+            // HyperOS; a stock AOSP dialer must get a plain SIM call.
+            val relayPeerDeviceId = body.peerDeviceId.takeIf {
+                callAudioBackend() == CallAudioBackend.XIAOMI_MILINK
+            }
+            AndroidShizukuSupport.placePhoneCall(appContext, telUri, relayPeerDeviceId)
         }.fold(
             onSuccess = { result ->
                 EdgeLinkLog.info(

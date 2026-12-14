@@ -25,7 +25,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val SHIZUKU_REQUEST_CODE = 61_240
-private const val SHIZUKU_USER_SERVICE_VERSION = 9
+private const val SHIZUKU_USER_SERVICE_VERSION = 10
 private const val SHIZUKU_USER_SERVICE_MAX_ATTEMPTS = 2
 private const val SHIZUKU_USER_SERVICE_RETRY_DELAY_MS = 200L
 private const val SHIZUKU_USER_SERVICE_BIND_TIMEOUT_MS = 5_000L
@@ -456,6 +456,15 @@ object AndroidShizukuSupport {
                 }
             )
         }
+
+    /**
+     * The bound root user service for the generic call-audio engine. The
+     * caller keeps the returned binder for the call's lifetime (uplink frames
+     * arrive every 40 ms; going through [withService]'s mutex per frame would
+     * serialize them behind unrelated root commands).
+     */
+    suspend fun callAudioService(context: Context): IEdgeLinkShizukuService =
+        withService(context) { service -> service }
 
     suspend fun pressPhoneKey(context: Context, keyCode: String): ShizukuOperationResult =
         withService(context) { service ->

@@ -87,7 +87,7 @@ final class EdgeLinkRuntime: ObservableObject {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
-        return ClipboardHistoryStore(directory: base.appendingPathComponent("EdgeLink", isDirectory: true))
+        return ClipboardHistoryStore(directory: base.appendingPathComponent(EdgeLinkInstance.applicationSupportDirectoryName, isDirectory: true))
     }()
     private var peerCapabilityHistory = false
     private var peerCapabilityThumbnail = false
@@ -107,7 +107,7 @@ final class EdgeLinkRuntime: ObservableObject {
             return nil
         }
         return MacPhotoSyncService(
-            directory: base.appendingPathComponent("EdgeLink/photo-sync", isDirectory: true),
+            directory: base.appendingPathComponent("\(EdgeLinkInstance.applicationSupportDirectoryName)/photo-sync", isDirectory: true),
             onImportDone: { [weak self] acked, failed in
                 Task { @MainActor in
                     self?.sendPhotoAck(acked: acked, failed: failed)
@@ -166,6 +166,10 @@ final class EdgeLinkRuntime: ObservableObject {
     /// 即時 DTMF 等「成功不更新 phoneCallStatus」的 action；失敗仍照常更新。
     private var quietPhoneActionRequestIds = Set<String>()
     private var activePhoneRelaySessionId: String?
+    // Generic AOSP call audio (non-Xiaomi phones): see GenericPhoneCallAudio.swift.
+    private var genericCallAudioSession: GenericPhoneCallAudioSession?
+    private var genericCallAudioSender: SerialEnvelopeSender?
+    private let genericCallAudioQueue = DispatchQueue(label: "EdgeLink.GenericCallAudio")
     private var phoneRelaySourceSequence = 0
     private var phoneRelaySourceSendFailed = false
     private var phoneCallStatuses: [String: PhoneCallStatusBody] = [:]
@@ -216,6 +220,10 @@ final class EdgeLinkRuntime: ObservableObject {
     private var xiaomiMirrorCloudflareDatagramsSent: UInt64 = 0
     private let xiaomiMirrorTurnSession = MacMirrorTurnSession()
     private var peerCapabilityMirrorTurn = false
+    /// From status.caps: "aosp_telephony" means a non-Xiaomi phone — skip the
+    /// native Xiaomi relay dial and the Xiaomi audio pipeline.
+    private var peerCallAudioBackend: String?
+    private var peerUsesGenericCallAudio: Bool { peerCallAudioBackend == "aosp_telephony" }
     private var didAutoBindXiaomiDistAudio = false
     private var didAutoQueryXiaomiMirrorDevices = false
     private var phoneBatteryLatestTs: Int64 = 0
@@ -1419,7 +1427,7 @@ final class EdgeLinkRuntime: ObservableObject {
         // don't race (a bridge call already DIALING makes the phone drop the
         // relayed placeCall). If the native path reports failure, fall back
         // to the bridge dial.
-        if UserDefaults.standard.bool(forKey: "xiaomiRelayCallNativeDial") {
+        if UserDefaults.standard.bool(forKey: "xiaomiRelayCallNativeDial"), !peerUsesGenericCallAudio {
             let placeholderRequestId = UUID().uuidString
             phoneCallStatus = Self.localizedPhoneActionInProgress("dial")
             startNativeRelayDial(number: number) { [weak self] nativeSent in
@@ -1623,6 +1631,9 @@ final class EdgeLinkRuntime: ObservableObject {
     private var castChannelSupervisorTimer: Timer?
 
     private func startCastChannelSupervisor() {
+        guard EdgeLinkInstance.xiaomiIntegrationsEnabled else {
+            return
+        }
         castChannelSupervisorTimer?.invalidate()
         let timer = Timer(timeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor in
@@ -2046,6 +2057,10 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func startXiaomiMiShareDiscovery(identity: LocalIdentity, reason: String) {
+        guard EdgeLinkInstance.xiaomiIntegrationsEnabled else {
+            DiagnosticsLog.info("xiaomi.mishare.discovery_skipped reason=\(reason) isolated_instance=true")
+            return
+        }
         let displayName = Host.current().localizedName ?? "EdgeLink Mac"
         xiaomiMiShareDiscovery.start(identitySeed: identity.deviceId, displayName: displayName)
         DiagnosticsLog.info(
@@ -2210,12 +2225,46 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func handleExternalURL(_ url: URL) {
-        guard url.scheme?.lowercased() == "edgelink" else {
+        guard url.scheme?.lowercased() == Self.registeredURLScheme else {
             DiagnosticsLog.warn("runtime.mac.url_ignored scheme=\(url.scheme ?? "none")")
             return
         }
         let command = Self.externalURLCommand(url)
         switch command {
+        case "pair-start", "pair-accept":
+            // Test-hooks builds only. pair-accept requires the SAS read
+            // off the phone and only confirms when it equals the SAS this Mac
+            // computed — the same comparison a person makes in PairingView.
+            guard EdgeLinkInstance.callAudioTestHooksEnabled else {
+                DiagnosticsLog.warn("runtime.mac.url_pair_refused not_test_instance")
+                return
+            }
+            if command == "pair-start" {
+                startPairing()
+                return
+            }
+            let typed = (Self.externalURLQueryArgs(url)["sas"] ?? "").filter(\.isNumber)
+            let shown = pairingSAS.filter(\.isNumber)
+            guard !shown.isEmpty, typed == shown else {
+                DiagnosticsLog.warn("runtime.mac.url_pair_accept_refused sas_mismatch_or_missing")
+                return
+            }
+            DiagnosticsLog.info("runtime.mac.url_pair_accept sas_match=true")
+            acceptPairing()
+        case "call-audio-test":
+            // Test-hooks builds only: dial, hold, hang up (docs/protocol.md
+            // 「通用 AOSP 通話音訊」 test hooks). Absent from default builds.
+            guard EdgeLinkInstance.callAudioTestHooksEnabled else {
+                DiagnosticsLog.warn("runtime.mac.url_call_audio_test_refused not_test_instance")
+                return
+            }
+            let args = Self.externalURLQueryArgs(url)
+            guard let number = args["number"], !number.isEmpty else {
+                DiagnosticsLog.warn("runtime.mac.url_call_audio_test_refused missing_number")
+                return
+            }
+            let holdSeconds = min(max(args["seconds"].flatMap(TimeInterval.init) ?? 30, 5), 60)
+            runCallAudioTestCall(number: number, holdSeconds: holdSeconds)
         case "debug-phone-relay", "phone-relay-debug":
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let queryItems = components?.queryItems ?? []
@@ -2278,6 +2327,40 @@ final class EdgeLinkRuntime: ObservableObject {
             registerPhoneMiConnectLyraService(args: args)
         default:
             DiagnosticsLog.warn("runtime.mac.url_ignored command=\(command)")
+        }
+    }
+
+    /// The scheme this build registered (EDGELINK_URL_SCHEME, "edgelink" for
+    /// the installed app).
+    private static let registeredURLScheme: String = {
+        let types = Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes") as? [[String: Any]]
+        let scheme = (types?.first?["CFBundleURLSchemes"] as? [String])?.first
+        return (scheme?.isEmpty == false ? scheme! : "edgelink").lowercased()
+    }()
+
+    private var callAudioTestTask: Task<Void, Never>?
+
+    /// Test instance only: places a call through the normal phone.action
+    /// path, keeps it up for holdSeconds (≤ 60), then hangs up.
+    private func runCallAudioTestCall(number: String, holdSeconds: TimeInterval) {
+        callAudioTestTask?.cancel()
+        callAudioTestTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard self.isConnected else {
+                DiagnosticsLog.warn("callaudio.mac.test_call_refused not_connected")
+                return
+            }
+            DiagnosticsLog.info(
+                "callaudio.mac.test_call_start numberFp=\(Self.fingerprint(number)) holdMs=\(Int(holdSeconds * 1_000))"
+            )
+            guard self.dialPhone(number: number) != nil else {
+                DiagnosticsLog.warn("callaudio.mac.test_call_dial_not_sent")
+                return
+            }
+            try? await Task.sleep(nanoseconds: UInt64(holdSeconds * 1_000_000_000))
+            if Task.isCancelled { return }
+            DiagnosticsLog.info("callaudio.mac.test_call_hangup")
+            _ = self.hangUpPhoneCall()
         }
     }
 
@@ -3225,7 +3308,7 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func startXiaomiMirrorRTSPDiagnosticSourceOnLaunchIfNeeded() {
-        guard Self.allowXiaomiScreenPrimaryRoute else {
+        guard Self.allowXiaomiScreenPrimaryRoute, EdgeLinkInstance.xiaomiIntegrationsEnabled else {
             return
         }
         startXiaomiMirrorRTSPDiagnosticSourceIfNeeded(
@@ -3820,9 +3903,11 @@ final class EdgeLinkRuntime: ObservableObject {
         phoneRelaySourceSequence = 0
         phoneRelaySourceSendFailed = false
         callRelayCloudflareBridge.start(sessionId: sessionId)
-        phoneRelayAudioController.echoCancellationEnabled = phoneRelayEchoCancellationEnabled
-        phoneRelayAudioController.startDownlink()
-        startPhoneRelaySession(reason: "phone_action_\(action)")
+        if EdgeLinkInstance.xiaomiIntegrationsEnabled, !peerUsesGenericCallAudio {
+            phoneRelayAudioController.echoCancellationEnabled = phoneRelayEchoCancellationEnabled
+            phoneRelayAudioController.startDownlink()
+            startPhoneRelaySession(reason: "phone_action_\(action)")
+        }
         let lanCandidateReady = await waitForPhoneRelayLANCandidateReady()
         let lanHost = lanCandidateReady
             ? Self.phoneRelayAdvertisedHost()
@@ -4004,6 +4089,12 @@ final class EdgeLinkRuntime: ObservableObject {
             return
         }
 
+        if body.kind == PhoneRelayPCMFrame.kind ||
+            (body.kind == "status" && (body.event?.hasPrefix("pcm_") ?? false)) {
+            handleGenericCallAudioMedia(body)
+            return
+        }
+
         if body.kind == "rtp" {
             callRelayCloudflareBridge.handle(body)
             return
@@ -4045,6 +4136,58 @@ final class EdgeLinkRuntime: ObservableObject {
             sendPhoneMirrorCallSourceHintIfNeeded()
         default:
             break
+        }
+    }
+
+    // Generic AOSP backend: the phone records the SIM call downlink with
+    // VOICE_DOWNLINK and plays our uplink into a TYPE_TELEPHONY track; both
+    // ride phone.relay.media kind=pcm. One GenericPhoneCallAudioSession per
+    // relay session, driven on genericCallAudioQueue; uplink envelopes go
+    // out through one serial sender so frames stay in order.
+    private func handleGenericCallAudioMedia(_ body: PhoneRelayMediaBody) {
+        if genericCallAudioSession?.sessionId != body.sessionId {
+            guard let secure = currentSession, isConnected else {
+                return
+            }
+            stopGenericCallAudio(reason: "replaced")
+            // The Xiaomi audio path prepared at dial time is not used by this
+            // phone: release its engine and RTSP listener.
+            phoneRelayAudioController.stopDownlink(reason: "generic_backend")
+            stopPhoneRelaySession(reason: "generic_backend")
+            let sender = SerialEnvelopeSender(session: secure, label: "callaudio.mac.uplink")
+            let encoder = JSONEncoder()
+            let factory = DefaultPhoneCallAudioRouteFactory(echoCancellation: phoneRelayEchoCancellationEnabled)
+            let session = GenericPhoneCallAudioSession(sessionId: body.sessionId, factory: factory) { media in
+                guard let data = try? encoder.encode(Envelope(t: EnvelopeType.phoneRelayMedia, b: media)) else {
+                    return
+                }
+                sender.send(data)
+            }
+            genericCallAudioSession = session
+            genericCallAudioSender = sender
+            DiagnosticsLog.info(
+                "callaudio.mac.session_created sessionId=\(body.sessionId) backend=aosp_telephony " +
+                    "aec=\(phoneRelayEchoCancellationEnabled) testHooks=\(EdgeLinkInstance.callAudioTestHooksEnabled)"
+            )
+        }
+        guard let session = genericCallAudioSession else {
+            return
+        }
+        genericCallAudioQueue.async {
+            session.handle(body)
+        }
+    }
+
+    private func stopGenericCallAudio(reason: String) {
+        guard let session = genericCallAudioSession else {
+            return
+        }
+        genericCallAudioSession = nil
+        let sender = genericCallAudioSender
+        genericCallAudioSender = nil
+        genericCallAudioQueue.async {
+            session.stop(reason: reason)
+            sender?.finish()
         }
     }
 
@@ -4641,6 +4784,7 @@ final class EdgeLinkRuntime: ObservableObject {
                 peerCapabilityBlob = false
                 peerClipboardBlobSupported = false
                 peerCapabilityMirrorTurn = false
+                peerCallAudioBackend = nil
                 cancelPendingClipboardBlob(success: false, reason: "new_session")
                 photoSyncService?.resetTransfers(reason: "new_session")
                 xiaomiMirrorTurnSession.stop(reason: "new_session")
@@ -4989,6 +5133,8 @@ final class EdgeLinkRuntime: ObservableObject {
         peerCapabilityBlob = caps.clipboardBlob
         peerClipboardBlobSupported = caps.clipboardBlob
         peerCapabilityMirrorTurn = caps.mirrorTurnDataChannel
+        peerCallAudioBackend = caps.callAudioBackend
+        DiagnosticsLog.info("callaudio.mac.peer_backend backend=\(caps.callAudioBackend ?? "unknown")")
         if let deviceName = caps.deviceName?.trimmingCharacters(in: .whitespacesAndNewlines),
            !deviceName.isEmpty,
            let peer = currentPeer,
@@ -5267,6 +5413,9 @@ final class EdgeLinkRuntime: ObservableObject {
     // the relay transport. Decision logic lives in LyraRelayTransportGlue
     // (unit-tested); this wires the runtime's state into it.
     private func configureLyraRelayBridge(session: SecureSessionHost, transport: String) {
+        guard EdgeLinkInstance.xiaomiIntegrationsEnabled else {
+            return
+        }
         LyraRelayTransportGlue.configureRelayBridge(
             transport: transport,
             context: relayBridgeGlueContext(sendPlaintext: { try await session.sendPlaintext($0) })
@@ -5313,6 +5462,9 @@ final class EdgeLinkRuntime: ObservableObject {
     // phone registers this Mac as an online relayCall device (gated the same way
     // as the LAN announcer).
     private func startXiaomiRelayAnnouncerIfEnabled() {
+        guard EdgeLinkInstance.xiaomiIntegrationsEnabled else {
+            return
+        }
         LyraRelayTransportGlue.startRelayAnnouncerIfEnabled(context: relayBridgeGlueContext())
     }
 
@@ -6030,6 +6182,7 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func stopPhoneCallRelayAudio(reason: String) {
+        stopGenericCallAudio(reason: reason)
         phoneRelayAudioController.stopDownlink(reason: reason)
         stopPhoneRelaySession(reason: reason)
         stopPhoneRelayProbe(reason: reason)
@@ -6393,5 +6546,40 @@ final class RelayClockSyncBox: @unchecked Sendable {
             return nil
         }
         return (offsetMs, rttMs)
+    }
+}
+
+
+/// Sends envelopes through a secure session strictly in order, from any
+/// thread. Bounded: when the session stalls, the oldest queued envelopes are
+/// dropped (real-time audio is useless late).
+final class SerialEnvelopeSender: @unchecked Sendable {
+    private let continuation: AsyncStream<Data>.Continuation
+
+    init(session: SecureSessionHost, label: String, bufferLimit: Int = 32) {
+        var captured: AsyncStream<Data>.Continuation?
+        let stream = AsyncStream<Data>(bufferingPolicy: .bufferingNewest(bufferLimit)) { captured = $0 }
+        continuation = captured!
+        Task.detached(priority: .userInitiated) {
+            var failures = 0
+            for await data in stream {
+                do {
+                    try await session.sendPlaintext(data)
+                } catch {
+                    failures += 1
+                    if failures == 1 || failures % 100 == 0 {
+                        DiagnosticsLog.warn("\(label).send_failed count=\(failures) error=\(error)")
+                    }
+                }
+            }
+        }
+    }
+
+    func send(_ data: Data) {
+        continuation.yield(data)
+    }
+
+    func finish() {
+        continuation.finish()
     }
 }

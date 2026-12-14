@@ -567,6 +567,80 @@ SDP / ICE signaling 仍是 secure frame envelope，雙向傳送：
 這裡只定義 signaling envelope；WebRTC library、MediaProjection、AudioPlaybackCapture、
 AccessibilityService 的平台實作不屬於本章協定格式。
 
+#### 通用 AOSP 通話音訊（非小米手機）
+
+手機上沒有小米 Mirror（`com.xiaomi.mirror`，MirrorCallService 所在）時，PHONERELAY
+改走通用 AOSP 路徑；有 Mirror 的手機行為完全不變。後端由 Android 端在 Mac 發起
+relay session（`phone.action` dial/answer，帶 `relaySessionId`）時判定：
+
+| 條件 | 後端 |
+| --- | --- |
+| 有 `com.xiaomi.mirror` | `xiaomi_milink`（上一節的 RTSP/RTP 路徑） |
+| 沒有，Shizuku 以 root（uid 0）執行 | `aosp_telephony` |
+| 都不是 | `none`：只有通話控制（dial/answer/hangup/DTMF） |
+
+Android 在 `status.caps` 帶 `callAudioBackend`（`xiaomi_milink` / `aosp_telephony` /
+`none`，舊版 peer 省略）。Mac 看到 `aosp_telephony` 時不做原生小米 relay dial、
+不準備小米音訊管線，直接送一般 `phone.action` dial。`aosp_telephony` 撥號時
+Android 不在 placeCall 帶小米的 relay extras。
+
+手機端實作：
+
+- 音訊在 root 的 `app_process` 子程序（`CallAudioHelperMain`）裡做，由 Shizuku user
+  service 啟動、用 stdin/stdout 的 `u8 type || u16be length || payload` frame 溝通。
+  Shizuku user service 程序本身建立 `VOICE_DOWNLINK` AudioRecord 會被拒
+  （"Cannot create AudioRecord"），單純的 root app_process 可以（OnePlus 13 /
+  OOS 16，2026-12-14 實測）。
+- 下行：`AudioRecord`，`AudioSource.VOICE_DOWNLINK`，16 kHz mono PCM16。
+- 上行：`AudioTrack`（`USAGE_MEDIA` / `CONTENT_TYPE_SPEECH`，16 kHz mono），
+  `setPreferredDevice(TYPE_TELEPHONY)`，audio policy 送到 `in_call_music` mix port。
+  先累積 200 ms 才開始播（jitter buffer），track buffer 600 ms。
+- 啟動閘門：(1) 已配對 Mac 發起的 relay session；(2) `PhoneCallReportPolicy` 判定的
+  SIM 通話處於 STATE_ACTIVE；(3) 子程序自己再確認 `AudioManager.mode == MODE_IN_CALL`。
+- Fail-closed：下行 routedDevice 不是 TYPE_TELEPHONY(18)、或 audio mode 離開
+  IN_CALL → 整個停掉並回 `pcm_audio_failed`；上行 `setPreferredDevice` 失敗、
+  routedDevice 不是 TYPE_TELEPHONY、或持續寫入但 playbackHead 不動 → 只停上行並回
+  `pcm_uplink_failed`，下行照常。
+- 上行 600 ms 收不到 frame 就釋放 track（`uplink_stopped:starved`）；secure channel
+  一斷，Android 立刻停掉整個 session。通話本身留給使用者，EdgeLink 不會因此掛斷。
+- 不寫任何錄音檔；log 只記計數與事件，不記音訊內容與完整電話號碼。
+
+Envelope（雙向同格式，`direction` 區分）：
+
+```json
+{"t":"phone.relay.media","b":{"sessionId":"…","direction":"android_to_mac","kind":"pcm","codec":"pcm_s16le","sampleRate":16000,"channels":1,"dataBase64":"…","bytes":1280,"sequence":12,"ts":1765700000000}}
+{"t":"phone.relay.media","b":{"sessionId":"…","direction":"android_to_mac","kind":"status","event":"pcm_uplink_failed","detail":"uplink_head_stalled","ts":1765700000000}}
+```
+
+- PCM s16le、16 kHz、mono，每則 40 ms（640 samples / 1280 bytes）。接收端拒收
+  `codec`/`sampleRate`/`channels` 不符、長度為奇數、超過 150 ms（4800 bytes）或
+  `bytes` 與實際長度不一致的 frame。Test vector：`docs/test-vectors/phone-relay-pcm-v1.json`。
+- 為什麼 40 ms、不壓縮：16 kHz PCM 是 32 KB/s，base64 後每則約 1.9 KB，遠低於
+  64 KB frame 上限。走 relay 時每個方向每秒 25 則，Durable Object 一秒收 50 則
+  incoming message，遠低於單一 object 1,000 req/s 的 soft limit；計費以 20:1 換算，
+  一小時通話約 9,000 個 billed request（Cloudflare Durable Objects limits / pricing
+  文件，2026-12-14 查）。20 ms 一則也撐得住，但訊息數加倍；40 ms 只多 20 ms 延遲。
+  同網段時 secure channel 本身走 LAN，不經過 Worker。Worker 不用改。
+- `kind=status` 事件（Android → Mac）：`pcm_downlink_started`、`pcm_uplink_ready`
+  （Mac 開始送上行）、`pcm_uplink_failed`（Mac 停上行來源，下行繼續）、
+  `pcm_audio_stopped`、`pcm_audio_failed`（Mac 停整個 session）。`detail` 是短的
+  機器可讀原因。
+
+Mac 端：`GenericPhoneCallAudioSession` 把下行交給可抽換的 `PhoneCallDownlinkSink`、
+上行取自 `PhoneCallUplinkSource`。預設是喇叭與麥克風；「通話回音消除」開著時兩者
+共用一個開了 voice processing 的 AVAudioEngine（與小米路徑同一個開關）。上行
+envelope 經單一序列 sender 送出，保證順序。
+
+測試 hooks（WAV）：只有用 `EDGELINK_EXTRA_SWIFT_CONDITIONS=EDGELINK_TEST_INSTANCE`
+建置時才會編進去，預設 build（含裝在 `/Applications` 的那份）沒有。啟用後讀該 app
+的 UserDefaults：`callAudioTestDownlinkWAVPath`（下行另存 16 kHz WAV）、
+`callAudioTestUplinkWAVPath`（上行改播指定 WAV）、`callAudioTestUplinkDelayMs`、
+`callAudioTestMuteSpeaker`，另有 URL `edgelink://call-audio-test?number=…&seconds=…`
+（撥號、保持 ≤ 60 秒、掛斷）與 `pair-start` / `pair-accept?sas=…`（SAS 必須等於 Mac
+算出的值）。測完要部署不帶旗標的 build。用不同 bundle ID 後綴
+（`EDGELINK_BUNDLE_SUFFIX=.xxx`）直接啟動的 debug build 有自己的 identity、
+Application Support 目錄與 log，並關掉小米整合，不會跟已安裝的 app 搶 relay host。
+
 #### Xiaomi 鏡像 KCP-over-TURN 媒體（`milink.mirror.rtc.*`）
 
 Xiaomi 鏡像在 cloudflare fallback 場景（LAN probe 失敗）有一條獨立的 WebRTC data
@@ -738,6 +812,8 @@ Xiaomi 裝置另有相容路線：Mac 在 `milink.command.result` 處理路徑�
 - `mirrorTurnDataChannel`：是否支援 Xiaomi 鏡像的 KCP-over-TURN 媒體路線
   （`milink.mirror.rtc.*` signaling + `edgelink-mirror-media` data channel）。
   省略視為 false；任一端不支援時鏡像 fallback 維持現行 cloudflare WebSocket 路線。
+- `callAudioBackend`（只有 Android 送）：`xiaomi_milink` / `aosp_telephony` / `none`，
+  見「通用 AOSP 通話音訊」。省略視為未知，Mac 維持原本的小米流程。
 
 未知欄位一律忽略（前向相容）。舊版 peer 收到 `status.caps` 直接丟掉；新版 peer 收到沒帶
 caps（或舊版）視為 `clipboardHistory=false, clipboardThumbnail=false, clipboardBlob=false`，

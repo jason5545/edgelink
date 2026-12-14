@@ -80,7 +80,17 @@ targets:
         DEVELOPMENT_TEAM: MW4GWYGX56
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         OTHER_SWIFT_FLAGS: "$(inherited) -Xcc -Wno-incomplete-umbrella"
-        PRODUCT_BUNDLE_IDENTIFIER: com.edgelink.mac
+        # The three EDGELINK_* settings are overridden on the xcodebuild
+        # command line only for the isolated call-audio test instance
+        # (docs/protocol.md「通用 AOSP 通話音訊」): a suffixed bundle ID gets its
+        # own identity/storage (EdgeLinkInstance), its own URL scheme, and the
+        # EDGELINK_TEST_INSTANCE compile condition for the WAV test hooks.
+        # Defaults keep the installed app byte-for-byte as before.
+        EDGELINK_BUNDLE_SUFFIX: ""
+        EDGELINK_URL_SCHEME: edgelink
+        EDGELINK_EXTRA_SWIFT_CONDITIONS: ""
+        PRODUCT_BUNDLE_IDENTIFIER: com.edgelink.mac$(EDGELINK_BUNDLE_SUFFIX)
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) $(EDGELINK_EXTRA_SWIFT_CONDITIONS)
         SWIFT_OBJC_BRIDGING_HEADER: Sources/App/EdgeLinkMac-Bridging-Header.h
     info:
       path: Sources/App/Info.plist
@@ -89,7 +99,7 @@ targets:
         CFBundleURLTypes:
           - CFBundleURLName: com.edgelink.mac
             CFBundleURLSchemes:
-              - edgelink
+              - $(EDGELINK_URL_SCHEME)
         LSUIElement: true
         NSUserActivityTypes:
           - INSendMessageIntent
@@ -180,6 +190,8 @@ targets:
       - path: Sources/App/XiaomiLyraMDNSPublisher.swift
       - path: Sources/App/MirrorPointerRouting.swift
       - path: Sources/App/LiveDTMF.swift
+      - path: Sources/App/EdgeLinkInstance.swift
+      - path: Sources/App/GenericPhoneCallAudio.swift
     dependencies:
       - target: EdgeLinkKit
       - target: LyraServerKit

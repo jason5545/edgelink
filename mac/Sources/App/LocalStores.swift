@@ -5,7 +5,7 @@ import Security
 
 final class KeychainIdentityStore: IdentityStore, @unchecked Sendable {
     private static let currentStorageVersion = 2
-    private let service = "com.edgelink.identity"
+    private let service = EdgeLinkInstance.identityKeychainService
     private let account = "local"
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
@@ -106,7 +106,7 @@ final class ApplicationSupportPairingStore: PairingStore, @unchecked Sendable {
         guard let base = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             throw LocalStoreError.missingApplicationSupportDirectory
         }
-        return base.appendingPathComponent("EdgeLink", isDirectory: true)
+        return base.appendingPathComponent(EdgeLinkInstance.applicationSupportDirectoryName, isDirectory: true)
     }
 }
 

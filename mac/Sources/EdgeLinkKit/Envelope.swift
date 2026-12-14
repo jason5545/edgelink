@@ -306,14 +306,17 @@ public struct StatusCapsBody: Codable, Equatable, Sendable {
     public let photoSync: Bool
     public let mirrorTurnDataChannel: Bool
     public let deviceName: String?
+    /// Phone's call-audio backend: "xiaomi_milink" | "aosp_telephony" | "none"; nil from older phones.
+    public let callAudioBackend: String?
 
-    public init(clipboardHistory: Bool = true, clipboardThumbnail: Bool = true, clipboardBlob: Bool = true, photoSync: Bool = false, mirrorTurnDataChannel: Bool = false, deviceName: String? = nil) {
+    public init(clipboardHistory: Bool = true, clipboardThumbnail: Bool = true, clipboardBlob: Bool = true, photoSync: Bool = false, mirrorTurnDataChannel: Bool = false, deviceName: String? = nil, callAudioBackend: String? = nil) {
         self.clipboardHistory = clipboardHistory
         self.clipboardThumbnail = clipboardThumbnail
         self.clipboardBlob = clipboardBlob
         self.photoSync = photoSync
         self.mirrorTurnDataChannel = mirrorTurnDataChannel
         self.deviceName = deviceName
+        self.callAudioBackend = callAudioBackend
     }
 
     public init(from decoder: Decoder) throws {
@@ -324,6 +327,7 @@ public struct StatusCapsBody: Codable, Equatable, Sendable {
         photoSync = try container.decodeIfPresent(Bool.self, forKey: .photoSync) ?? false
         mirrorTurnDataChannel = try container.decodeIfPresent(Bool.self, forKey: .mirrorTurnDataChannel) ?? false
         deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
+        callAudioBackend = try container.decodeIfPresent(String.self, forKey: .callAudioBackend)
     }
 }
 
@@ -635,6 +639,14 @@ public struct PhoneRelayMediaBody: Codable, Equatable, Sendable {
     public let sequence: Int?
     public let event: String?
     public let ts: Int64
+    /// kind=pcm only: "pcm_s16le" (docs/protocol.md「通用 AOSP 通話音訊」).
+    public let codec: String?
+    /// kind=pcm only: 16000.
+    public let sampleRate: Int?
+    /// kind=pcm only: 1.
+    public let channels: Int?
+    /// kind=status only: short machine-readable reason (never audio or numbers).
+    public let detail: String?
 
     public init(
         sessionId: String,
@@ -644,7 +656,11 @@ public struct PhoneRelayMediaBody: Codable, Equatable, Sendable {
         bytes: Int? = nil,
         sequence: Int? = nil,
         event: String? = nil,
-        ts: Int64
+        ts: Int64,
+        codec: String? = nil,
+        sampleRate: Int? = nil,
+        channels: Int? = nil,
+        detail: String? = nil
     ) {
         self.sessionId = sessionId
         self.direction = direction
@@ -654,6 +670,10 @@ public struct PhoneRelayMediaBody: Codable, Equatable, Sendable {
         self.sequence = sequence
         self.event = event
         self.ts = ts
+        self.codec = codec
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.detail = detail
     }
 }
 

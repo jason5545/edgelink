@@ -234,7 +234,9 @@ data class StatusCapsBody(
     val clipboardBlob: Boolean = false,
     val photoSync: Boolean = false,
     val mirrorTurnDataChannel: Boolean = false,
-    val deviceName: String? = null
+    val deviceName: String? = null,
+    /** Call-audio backend this phone uses: xiaomi_milink | aosp_telephony | none. */
+    val callAudioBackend: String? = null
 )
 
 @Serializable
@@ -385,7 +387,15 @@ data class PhoneRelayMediaBody(
     val bytes: Int? = null,
     val sequence: Int? = null,
     val event: String? = null,
-    val ts: Long
+    val ts: Long,
+    /** kind=pcm only: "pcm_s16le" (see docs/protocol.md「通用 AOSP 通話音訊」). */
+    val codec: String? = null,
+    /** kind=pcm only: 16000. */
+    val sampleRate: Int? = null,
+    /** kind=pcm only: 1. */
+    val channels: Int? = null,
+    /** kind=status only: short machine-readable reason (never audio or phone numbers). */
+    val detail: String? = null
 )
 
 @Serializable

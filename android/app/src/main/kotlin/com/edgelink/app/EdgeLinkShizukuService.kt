@@ -35,8 +35,34 @@ private val MIRROR_BT_LOGCAT_COMMAND = arrayOf(
 
 class EdgeLinkShizukuService : IEdgeLinkShizukuService.Stub() {
     override fun destroy() {
+        callAudioEngine.stop("service_destroy")
         System.exit(0)
     }
+
+    // Generic AOSP call audio (VOICE_DOWNLINK capture + TYPE_TELEPHONY uplink
+    // track). The app gates start on a SIM call plus a Mac relay session; the
+    // engine runs in a root app_process child (CallAudioHelperMain), re-checks
+    // MODE_IN_CALL itself and fails closed on bad routing.
+    private val callAudioEngine = CallAudioHelperProcess()
+
+    override fun startCallAudio(listener: ICallAudioListener?): String {
+        if (listener == null) {
+            return "error:no_listener"
+        }
+        return callAudioEngine.start(listener)
+    }
+
+    override fun writeCallUplink(pcm: ByteArray?) {
+        if (pcm != null) {
+            callAudioEngine.writeUplink(pcm)
+        }
+    }
+
+    override fun stopCallAudio(reason: String?) {
+        callAudioEngine.stop(reason?.take(64).orEmpty().ifBlank { "unspecified" })
+    }
+
+    override fun callAudioStatus(): String = callAudioEngine.status()
 
     // Permission gate for the mi_connect networking probe. mi_connect's
     // PermissionChecker refuses every binder caller except uid 1000, but it

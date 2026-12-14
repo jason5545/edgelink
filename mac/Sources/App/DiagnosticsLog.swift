@@ -54,7 +54,7 @@ enum DiagnosticsLog {
         guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             throw DiagnosticsLogError.missingApplicationSupport
         }
-        let directory = base.appendingPathComponent("EdgeLink", isDirectory: true)
+        let directory = base.appendingPathComponent(EdgeLinkInstance.applicationSupportDirectoryName, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent("diagnostics.log")
     }
