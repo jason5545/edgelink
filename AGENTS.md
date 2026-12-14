@@ -51,6 +51,7 @@
 ## Android 與裝置診斷
 
 - `[DEFAULT]` 開始 adb 診斷前，先用 `adb devices` 確認 USB 裝置與連線狀態。手機目前通常已連線，且 adb root 可用，但不要把這件事當成無條件保證。
+- `[MUST]` Android 安裝走 `./gradlew installDebug`：`app/build.gradle.kts` 的 `installation.installOptions` 會帶 `-i com.android.vending`，把安裝來源標成 Play 商店。手動 `adb install` 也要加 `-i com.android.vending`，否則安裝來源變回側載，台新 Richart 會因為「側載 App 有無障礙服務」（`RemoteInputService`）封鎖登入（2026-12-15 實測）。覆蓋安裝不會清資料，不用重新配對；不要先解除安裝。
 - `[OBSERVED]` 2026-08-12：手機上 Shizuku 以 uid 0（root）運行，因此 `EdgeLinkShizukuService` 內可直接執行需 root 的操作（例如 `su 1000 -c ...` 進 uid 1000 keystore namespace 存取 `lyra_store_manager` alias），不需要另外假設只有 shell（uid 2000）權限。
 - Android diagnostics log：
 

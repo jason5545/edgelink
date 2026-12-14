@@ -25,6 +25,13 @@ android {
         compose = true
         aidl = true
     }
+
+    // installDebug／installRelease 一律把安裝來源標成 Play 商店。
+    // 台新 Richart 等銀行 App 會封鎖「側載＋有無障礙服務」的手機，
+    // EdgeLink 的 RemoteInputService 會被算進去（2026-12-15）。
+    installation {
+        installOptions += listOf("-i", "com.android.vending")
+    }
 }
 
 abstract class BuildLyraSeedDexTask : DefaultTask() {
