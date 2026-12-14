@@ -2266,6 +2266,13 @@ final class EdgeLinkRuntime: ObservableObject {
             let holdSeconds = min(max(args["seconds"].flatMap(TimeInterval.init) ?? 30, 5), 60)
             runCallAudioTestCall(number: number, holdSeconds: holdSeconds)
         case "debug-phone-relay", "phone-relay-debug":
+            // Dials an arbitrary number on the paired phone, so any local
+            // process (or a clicked link) could place calls through it.
+            // Test-hooks builds only, like call-audio-test.
+            guard EdgeLinkInstance.callAudioTestHooksEnabled else {
+                DiagnosticsLog.warn("runtime.mac.url_debug_phone_relay_refused not_test_instance")
+                return
+            }
             let components = URLComponents(url: url, resolvingAgainstBaseURL: false)
             let queryItems = components?.queryItems ?? []
             let number = queryItems.first { $0.name == "number" }?.value ?? Self.phoneRelayDebugDefaultNumber
