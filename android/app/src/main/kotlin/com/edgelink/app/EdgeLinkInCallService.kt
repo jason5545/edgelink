@@ -15,8 +15,14 @@ private const val EXTRA_CALL_RELAYED = "telecomm.EXTRA_CALL_RELAYED"
 private const val EXTRA_RELAY_DEVICE_ID = "telecomm.EXTRA_RELAY_DEVICE_ID"
 
 class EdgeLinkInCallService : InCallService() {
+    override fun onCreate() {
+        super.onCreate()
+        activeService = this
+    }
+
     override fun onCallAdded(call: Call) {
         super.onCallAdded(call)
+        activeService = this
         EdgeLinkLog.configure(applicationContext)
         DistAudioConnector.appContext = applicationContext
         EdgeLinkInCallCallStore.telecomManager =
@@ -39,6 +45,10 @@ class EdgeLinkInCallService : InCallService() {
     }
 
     override fun onDestroy() {
+        if (activeService === this) {
+            activeService = null
+        }
+        agentMuted = false
         EdgeLinkInCallCallStore.clear()
         super.onDestroy()
     }
@@ -48,6 +58,11 @@ class EdgeLinkInCallService : InCallService() {
         private var callsIdleListener: ((String) -> Unit)? = null
         @Volatile
         private var callStatusListener: ((PhoneCallStatusBody) -> Unit)? = null
+        @Volatile
+        private var activeService: EdgeLinkInCallService? = null
+        /** The phone mic was muted for an agent-driven call (Mac agent bridge). */
+        @Volatile
+        private var agentMuted = false
 
         fun setCallsIdleListener(listener: ((String) -> Unit)?) {
             callsIdleListener = listener
@@ -73,6 +88,36 @@ class EdgeLinkInCallService : InCallService() {
 
         fun hasOngoingCall(): Boolean =
             EdgeLinkInCallCallStore.hasOngoingCall()
+
+        /**
+         * Mutes/unmutes the phone microphone through Telecom while an agent
+         * speaks for the user, so room sound does not mix into the uplink.
+         * Only for an ongoing call; Telecom resets mute when calls end.
+         */
+        fun setAgentMute(muted: Boolean): ShizukuOperationResult {
+            val service = activeService
+                ?: return ShizukuOperationResult(false, "phone:mute no_incall_service")
+            if (!EdgeLinkInCallCallStore.hasOngoingCall()) {
+                return ShizukuOperationResult(false, "phone:mute no_active_call")
+            }
+            return runCatching {
+                service.setMuted(muted)
+                agentMuted = muted
+                ShizukuOperationResult(true, "phone:mute muted=$muted")
+            }.getOrElse { error ->
+                ShizukuOperationResult(false, "phone:mute failed=${error.javaClass.simpleName}")
+            }
+        }
+
+        /** Gives the mic back to the user if an agent had muted it. */
+        fun clearAgentMute(reason: String) {
+            if (!agentMuted) {
+                return
+            }
+            val result = setAgentMute(false)
+            agentMuted = false
+            EdgeLinkLog.info("phone.android.agent_mute_cleared reason=$reason success=${result.success}")
+        }
 
         /** A SIM call (per [PhoneCallReportPolicy]) is in STATE_ACTIVE. */
         fun hasActiveCall(): Boolean =

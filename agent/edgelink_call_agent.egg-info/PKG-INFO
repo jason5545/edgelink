@@ -1,0 +1,12 @@
+Metadata-Version: 2.4
+Name: edgelink-call-agent
+Version: 0.1.0
+Summary: Local call agent for EdgeLink: speech in/out for a phone call, controlled over MCP.
+Requires-Python: <3.13,>=3.12
+Requires-Dist: mcp==2.3.0
+Requires-Dist: mlx-audio==0.6.11
+Requires-Dist: numpy
+Requires-Dist: scipy
+Requires-Dist: soundfile
+Requires-Dist: uvicorn
+Requires-Dist: opencc-python-reimplemented==0.1.7

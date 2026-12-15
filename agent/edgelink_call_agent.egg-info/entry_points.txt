@@ -1,0 +1,2 @@
+[console_scripts]
+edgelink-call-agent = edgelink_call_agent.server:main

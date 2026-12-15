@@ -1,0 +1,12 @@
+pyproject.toml
+edgelink_call_agent/__init__.py
+edgelink_call_agent/bridge.py
+edgelink_call_agent/server.py
+edgelink_call_agent/speech.py
+edgelink_call_agent/vad.py
+edgelink_call_agent.egg-info/PKG-INFO
+edgelink_call_agent.egg-info/SOURCES.txt
+edgelink_call_agent.egg-info/dependency_links.txt
+edgelink_call_agent.egg-info/entry_points.txt
+edgelink_call_agent.egg-info/requires.txt
+edgelink_call_agent.egg-info/top_level.txt

@@ -170,6 +170,10 @@ final class EdgeLinkRuntime: ObservableObject {
     private var genericCallAudioSession: GenericPhoneCallAudioSession?
     private var genericCallAudioSender: SerialEnvelopeSender?
     private let genericCallAudioQueue = DispatchQueue(label: "EdgeLink.GenericCallAudio")
+    // Local call-agent bridge (AgentCallBridge.swift).
+    private var agentBridge: AgentCallBridge?
+    private var agentBridgeDelegateBox: AgentBridgeDelegateBox?
+    private var genericCallAudioUsesAgent = false
     private var phoneRelaySourceSequence = 0
     private var phoneRelaySourceSendFailed = false
     private var phoneCallStatuses: [String: PhoneCallStatusBody] = [:]
@@ -273,6 +277,7 @@ final class EdgeLinkRuntime: ObservableObject {
         presenceClient = PresenceClient(baseURL: workerBaseURL)
         callRelayCloudflareBridge = CallRelayCloudflareBridge(downlinkPlayer: phoneRelayAudioController.downlinkPlayer)
         phoneRelayAudioController.echoCancellationEnabled = phoneRelayEchoCancellationEnabled
+        startAgentBridge()
         notificationPresenter.onCopyVerificationCode = { [weak self] code in
             Task { @MainActor in
                 self?.copyVerificationCode(code, reason: "notification_action")
@@ -4163,7 +4168,21 @@ final class EdgeLinkRuntime: ObservableObject {
             stopPhoneRelaySession(reason: "generic_backend")
             let sender = SerialEnvelopeSender(session: secure, label: "callaudio.mac.uplink")
             let encoder = JSONEncoder()
-            let factory = DefaultPhoneCallAudioRouteFactory(echoCancellation: phoneRelayEchoCancellationEnabled)
+            let usesAgent = agentBridge?.hasClient == true
+            let factory: PhoneCallAudioRouteFactory
+            if usesAgent, let bridge = agentBridge {
+                factory = AgentPhoneCallAudioRouteFactory(
+                    bridge: bridge,
+                    makeMonitorSink: UserDefaults.standard.bool(forKey: Self.agentCallMonitorSpeakerDefaultsKey)
+                        ? { SpeakerPhoneCallDownlinkSink(sharedEngine: nil) } : nil,
+                    onDrained: { [weak bridge] in
+                        bridge?.sendControl(["event": "uplink_drained"])
+                    }
+                )
+            } else {
+                factory = DefaultPhoneCallAudioRouteFactory(echoCancellation: phoneRelayEchoCancellationEnabled)
+            }
+            genericCallAudioUsesAgent = usesAgent
             let session = GenericPhoneCallAudioSession(sessionId: body.sessionId, factory: factory) { media in
                 guard let data = try? encoder.encode(Envelope(t: EnvelopeType.phoneRelayMedia, b: media)) else {
                     return
@@ -4174,8 +4193,18 @@ final class EdgeLinkRuntime: ObservableObject {
             genericCallAudioSender = sender
             DiagnosticsLog.info(
                 "callaudio.mac.session_created sessionId=\(body.sessionId) backend=aosp_telephony " +
-                    "aec=\(phoneRelayEchoCancellationEnabled) testHooks=\(EdgeLinkInstance.callAudioTestHooksEnabled)"
+                    "aec=\(phoneRelayEchoCancellationEnabled) testHooks=\(EdgeLinkInstance.callAudioTestHooksEnabled) " +
+                    "agent=\(usesAgent)"
             )
+            if usesAgent {
+                // The agent speaks for the user: keep room sound at the phone
+                // out of the uplink. Android unmutes on its own when the
+                // secure channel drops or the session disarms.
+                _ = sendPhoneAction(action: "mute", quietOnSuccess: true)
+            }
+        }
+        if genericCallAudioUsesAgent, body.kind == "status", let event = body.event {
+            agentBridge?.sendControl(["event": "audio", "state": event])
         }
         guard let session = genericCallAudioSession else {
             return
@@ -4190,6 +4219,10 @@ final class EdgeLinkRuntime: ObservableObject {
             return
         }
         genericCallAudioSession = nil
+        if genericCallAudioUsesAgent {
+            agentBridge?.sendControl(["event": "audio", "state": "stopped", "reason": reason])
+        }
+        genericCallAudioUsesAgent = false
         let sender = genericCallAudioSender
         genericCallAudioSender = nil
         genericCallAudioQueue.async {
@@ -6073,6 +6106,7 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func handlePhoneCallStatus(_ status: PhoneCallStatusBody) {
+        forwardCallStatusToAgent(status)
         if status.callId == "all" {
             incomingCallPresenter.endAll(reason: .remoteEnded)
             phoneCallStatuses.removeAll()
@@ -6149,6 +6183,12 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func handlePhoneActionResult(_ result: PhoneActionResultBody) {
+        agentBridge?.sendControl([
+            "event": "action_result",
+            "action": result.action,
+            "ok": result.success,
+            "error": result.error ?? NSNull()
+        ])
         let pendingAction = pendingPhoneActions.removeValue(forKey: result.requestId)
         let quietOnSuccess = quietPhoneActionRequestIds.remove(result.requestId) != nil
         if result.requestId == phoneRelayDebugDialRequestID && !result.success {
@@ -6588,5 +6628,123 @@ final class SerialEnvelopeSender: @unchecked Sendable {
 
     func finish() {
         continuation.finish()
+    }
+}
+
+
+// MARK: - Call agent bridge
+
+/// Forwards AgentCallBridge callbacks (main queue) to the main-actor runtime.
+final class AgentBridgeDelegateBox: AgentCallBridgeDelegate {
+    weak var runtime: EdgeLinkRuntime?
+
+    init(runtime: EdgeLinkRuntime) {
+        self.runtime = runtime
+    }
+
+    func agentBridge(_ bridge: AgentCallBridge, didReceive control: [String: Any]) {
+        MainActor.assumeIsolated {
+            runtime?.handleAgentControl(control)
+        }
+    }
+
+    func agentBridgeClientChanged(_ bridge: AgentCallBridge, connected: Bool) {
+        MainActor.assumeIsolated {
+            runtime?.handleAgentClientChanged(connected: connected)
+        }
+    }
+}
+
+extension EdgeLinkRuntime {
+    static let agentCallMonitorSpeakerDefaultsKey = "agentCallMonitorSpeaker"
+
+    fileprivate func startAgentBridge() {
+        let bridge = AgentCallBridge(socketPath: AgentCallBridge.defaultSocketPath())
+        let box = AgentBridgeDelegateBox(runtime: self)
+        bridge.delegate = box
+        do {
+            try bridge.start()
+            agentBridge = bridge
+            agentBridgeDelegateBox = box
+        } catch {
+            DiagnosticsLog.error("agent.mac.bridge_start_failed", error)
+        }
+    }
+
+    fileprivate func handleAgentClientChanged(connected: Bool) {
+        if connected {
+            agentBridge?.sendControl(agentStatusObject(event: "hello"))
+        }
+    }
+
+    fileprivate func agentStatusObject(event: String) -> [String: Any] {
+        [
+            "event": event,
+            "connected": isConnected,
+            "callActive": isPhoneCallActive,
+            "peerBackend": peerCallAudioBackend ?? "unknown",
+            "agentAudio": genericCallAudioUsesAgent,
+            "queuedUplinkMs": agentBridge?.queuedUplinkMs ?? 0,
+            "dialAllowlistCount": AgentDialAllowlist.current().count
+        ]
+    }
+
+    fileprivate func forwardCallStatusToAgent(_ status: PhoneCallStatusBody) {
+        guard let bridge = agentBridge, bridge.hasClient else { return }
+        // No phone number: a fingerprint is enough to tell calls apart.
+        bridge.sendControl([
+            "event": "call_status",
+            "callId": status.callId,
+            "state": status.state,
+            "direction": status.direction ?? "unknown",
+            "handleFp": status.handle.map { Self.fingerprint($0) } ?? NSNull(),
+            "reason": status.reason
+        ])
+    }
+
+    fileprivate func handleAgentControl(_ control: [String: Any]) {
+        guard let bridge = agentBridge else { return }
+        let op = control["op"] as? String ?? ""
+        let id = control["id"] ?? NSNull()
+        func reply(_ ok: Bool, _ extra: [String: Any] = [:]) {
+            var object: [String: Any] = ["event": "reply", "id": id, "op": op, "ok": ok]
+            extra.forEach { object[$0.key] = $0.value }
+            bridge.sendControl(object)
+        }
+        switch op {
+        case "status":
+            var object = agentStatusObject(event: "reply")
+            object["id"] = id
+            object["op"] = op
+            object["ok"] = true
+            bridge.sendControl(object)
+        case "dial":
+            let number = control["number"] as? String ?? ""
+            guard AgentDialAllowlist.allows(number, list: AgentDialAllowlist.current()) else {
+                DiagnosticsLog.warn("agent.mac.dial_refused not_allowlisted numberFp=\(Self.fingerprint(number))")
+                reply(false, ["error": "number_not_allowlisted"])
+                return
+            }
+            guard isConnected, peerUsesGenericCallAudio else {
+                reply(false, ["error": isConnected ? "peer_not_generic_call_audio" : "phone_not_connected"])
+                return
+            }
+            DiagnosticsLog.info("agent.mac.dial numberFp=\(Self.fingerprint(number))")
+            reply(dialPhone(number: number) != nil)
+        case "answer":
+            reply(answerPhoneCall() != nil)
+        case "hangup":
+            reply(hangUpPhoneCall() != nil)
+        case "dtmf":
+            let digits = control["digits"] as? String ?? ""
+            reply(sendPhoneDTMF(sequence: digits) != nil)
+        case "mute", "unmute":
+            reply(sendPhoneAction(action: op, quietOnSuccess: true) != nil)
+        case "clear_uplink":
+            let dropped = bridge.clearUplink()
+            reply(true, ["droppedMs": dropped / 32])
+        default:
+            reply(false, ["error": "unknown_op"])
+        }
     }
 }

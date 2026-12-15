@@ -192,6 +192,7 @@ targets:
       - path: Sources/App/LiveDTMF.swift
       - path: Sources/App/EdgeLinkInstance.swift
       - path: Sources/App/GenericPhoneCallAudio.swift
+      - path: Sources/App/AgentCallBridge.swift
     dependencies:
       - target: EdgeLinkKit
       - target: LyraServerKit

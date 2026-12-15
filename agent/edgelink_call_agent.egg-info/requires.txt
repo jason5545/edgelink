@@ -1,0 +1,7 @@
+mcp==2.3.0
+mlx-audio==0.6.11
+numpy
+scipy
+soundfile
+uvicorn
+opencc-python-reimplemented==0.1.7

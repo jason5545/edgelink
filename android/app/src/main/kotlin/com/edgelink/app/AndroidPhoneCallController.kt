@@ -11,6 +11,8 @@ private const val PHONE_ACTION_DIAL = "dial"
 private const val PHONE_ACTION_ANSWER = "answer"
 private const val PHONE_ACTION_HANGUP = "hangup"
 private const val PHONE_ACTION_DTMF = "dtmf"
+private const val PHONE_ACTION_MUTE = "mute"
+private const val PHONE_ACTION_UNMUTE = "unmute"
 
 class AndroidPhoneCallController(
     context: Context,
@@ -28,6 +30,7 @@ class AndroidPhoneCallController(
             PHONE_ACTION_ANSWER -> pressKey(body, "KEYCODE_HEADSETHOOK", now)
             PHONE_ACTION_HANGUP -> pressKey(body, "KEYCODE_ENDCALL", now)
             PHONE_ACTION_DTMF -> sendDtmf(body, now)
+            PHONE_ACTION_MUTE, PHONE_ACTION_UNMUTE -> setMute(body, body.action == PHONE_ACTION_MUTE, now)
             else -> PhoneActionResultBody(
                 requestId = body.requestId,
                 action = body.action,
@@ -144,6 +147,18 @@ class AndroidPhoneCallController(
                 }
             )
         }
+    }
+
+    private fun setMute(body: PhoneActionBody, muted: Boolean, now: Long): PhoneActionResultBody {
+        val result = EdgeLinkInCallService.setAgentMute(muted)
+        EdgeLinkLog.info("phone.android.action_result action=${body.action} success=${result.success} detail=${result.message}")
+        return PhoneActionResultBody(
+            requestId = body.requestId,
+            action = body.action,
+            success = result.success,
+            error = result.message.takeUnless { result.success },
+            ts = now
+        )
     }
 
     private suspend fun pressKey(body: PhoneActionBody, keyCode: String, now: Long): PhoneActionResultBody {
