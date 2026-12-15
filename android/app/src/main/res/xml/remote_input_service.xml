@@ -6,4 +6,5 @@
   android:canPerformGestures="true"
   android:canRetrieveWindowContent="true"
   android:description="@string/remote_input_service_description"
+  android:isAccessibilityTool="true"
   android:notificationTimeout="50" />
