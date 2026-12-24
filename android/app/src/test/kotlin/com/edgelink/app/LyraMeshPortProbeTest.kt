@@ -1,8 +1,11 @@
 package com.edgelink.app
 
+import com.edgelink.XiaomiOnly
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.junit.experimental.categories.Category
 
+@Category(XiaomiOnly::class)
 class LyraMeshPortProbeTest {
 
     // Real `ss -ulpn` shape from the device (2026-08-08): process names are

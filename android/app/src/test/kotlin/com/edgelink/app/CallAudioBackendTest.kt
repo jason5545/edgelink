@@ -1,10 +1,13 @@
 package com.edgelink.app
 
 import android.media.AudioRecord
+import com.edgelink.XiaomiOnly
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.junit.experimental.categories.Category
 
 class CallAudioBackendTest {
+    @Category(XiaomiOnly::class)
     @Test
     fun xiaomiMirrorKeepsTheMiLinkPath() {
         assertEquals(CallAudioBackend.XIAOMI_MILINK, CallAudioBackend.select(hasXiaomiMirror = true, shizukuUid = 0))

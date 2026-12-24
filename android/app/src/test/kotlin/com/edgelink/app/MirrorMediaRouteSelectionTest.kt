@@ -1,10 +1,12 @@
 package com.edgelink.app
 
+import com.edgelink.XiaomiOnly
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.experimental.categories.Category
 
 /**
  * Mirror media route selection (`selectMirrorMediaRouteFor`). Pins the
@@ -13,6 +15,7 @@ import org.junit.Test
  * when both sides advertise mirrorTurnDataChannel, fall back to the WS/TCP
  * cloudflare route otherwise, and never pick lan_direct without a probe.
  */
+@Category(XiaomiOnly::class)
 class MirrorMediaRouteSelectionTest {
 
     // Mirrors the exact arg set the Mac sends for the relay-carried mirror

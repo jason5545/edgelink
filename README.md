@@ -17,6 +17,20 @@ encrypted Cloudflare relay, pairing, and device workflows are implemented and te
 The native EdgeLink protocol remains documented in [`docs/protocol.md`](docs/protocol.md), with
 reproducible crypto vectors in [`docs/test-vectors/`](docs/test-vectors/).
 
+## Tests
+
+Run `./scripts/test.sh` from the repository root for Android, EdgeLinkKit and
+EdgeLinkMacTests. Run `./scripts/test.sh mi` to include Xiaomi tests and the
+LyraServer suite. Both commands regenerate the Xcode project with XcodeGen.
+
+When running the platforms separately, use `./gradlew test` in `android/`
+or `xcodebuild test` with the desired scheme in `mac/`. Append `-Pmi` to
+Gradle or `EDGELINK_TESTS=mi` to xcodebuild to include Xiaomi tests.
+
+Mark Xiaomi-specific JUnit classes or methods with `@Category(XiaomiOnly::class)`.
+For Swift, use the test filename patterns in `TestSelection` in `mac/project.yml`
+or guard individual cases in a shared file with `#if EDGELINK_MI_TESTS`.
+
 ## Xiaomi Lyra / Mi Share interoperability
 
 EdgeLinkMac now implements the Xiaomi Lyra path directly instead of handing file transfers to the

@@ -7,6 +7,19 @@ packages:
   WebRTC:
     url: https://github.com/stasel/WebRTC.git
     exactVersion: "149.0.0"
+settingGroups:
+  TestSelection:
+    base:
+      # 只在測試目標篩選。EDGELINK_TESTS=mi 加回小米測試，其他值維持預設。
+      EDGELINK_MI_TEST_FILES: >-
+        Lyra*Tests.swift Xiaomi*Tests.swift Mirror*Tests.swift MiTrust*Tests.swift
+        Mijia*Tests.swift Miplay*Tests.swift DuoScreen*Tests.swift PhoneRelayMediaTests.swift
+        KeychainSandboxTests.swift FakeXiaomiPhone.swift
+      EDGELINK_INCLUDE_mi: "$(EDGELINK_MI_TEST_FILES)"
+      EXCLUDED_SOURCE_FILE_NAMES: "$(inherited) $(EDGELINK_MI_TEST_FILES)"
+      INCLUDED_SOURCE_FILE_NAMES: "$(inherited) $(EDGELINK_INCLUDE_$(EDGELINK_TESTS))"
+      EDGELINK_FLAGS_mi: EDGELINK_MI_TESTS
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(EDGELINK_FLAGS_$(EDGELINK_TESTS))"
 targets:
   EdgeLinkKit:
     type: framework
@@ -147,6 +160,7 @@ targets:
     dependencies:
       - target: EdgeLinkKit
     settings:
+      groups: [TestSelection]
       base:
         GENERATE_INFOPLIST_FILE: YES
   EdgeLinkMacTests:
@@ -197,6 +211,7 @@ targets:
       - target: EdgeLinkKit
       - target: LyraServerKit
     settings:
+      groups: [TestSelection]
       base:
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_OBJC_BRIDGING_HEADER: Tests/EdgeLinkMacTests/EdgeLinkMacTests-Bridging-Header.h
@@ -209,6 +224,7 @@ targets:
       - target: EdgeLinkKit
       - target: LyraServerKit
     settings:
+      groups: [TestSelection]
       base:
         GENERATE_INFOPLIST_FILE: YES
 schemes:

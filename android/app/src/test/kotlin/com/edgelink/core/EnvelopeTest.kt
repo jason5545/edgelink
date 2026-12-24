@@ -1,7 +1,9 @@
 package com.edgelink.core
 
+import com.edgelink.XiaomiOnly
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import org.junit.experimental.categories.Category
 
 class EnvelopeTest {
     @Test
@@ -129,15 +131,6 @@ class EnvelopeTest {
         )
         assertEquals(null, legacyPhoneAction.b.lanHost)
         assertEquals(null, legacyPhoneAction.b.lanProbePort)
-        // The bridge-fallback dial carries the Mac's lyra device id so the
-        // Android placeCall writes the official handleRelayDialRequest
-        // relay extras (telecomm.EXTRA_CALL_RELAYED etc.); legacy bodies
-        // without the field decode as null.
-        val relayExtrasAction = EnvelopeCodec.decode<PhoneActionBody>(
-            """{"t":"phone.action","b":{"requestId":"call-2","action":"dial","number":"800","peerDeviceId":"721572C3"}}"""
-                .encodeToByteArray()
-        )
-        assertEquals("721572C3", relayExtrasAction.b.peerDeviceId)
         assertEquals(null, legacyPhoneAction.b.peerDeviceId)
 
         val phoneResultBytes = EnvelopeCodec.encode(
@@ -196,24 +189,6 @@ class EnvelopeTest {
         assertEquals("android_to_mac", relayMedia.b.direction)
         assertEquals(7, relayMedia.b.sequence)
 
-        val mirrorMediaBytes = EnvelopeCodec.encode(
-            EnvelopeTypes.MILINK_MIRROR_MEDIA,
-            MiLinkMirrorMediaBody(
-                sessionId = "mirror-session-1",
-                direction = "android_to_mac",
-                kind = "rtp",
-                dataBase64 = "gIA=",
-                bytes = 2,
-                sequence = 8,
-                ts = 1783510258
-            )
-        )
-        val mirrorMedia = EnvelopeCodec.decode<MiLinkMirrorMediaBody>(mirrorMediaBytes)
-        assertEquals(EnvelopeTypes.MILINK_MIRROR_MEDIA, mirrorMedia.t)
-        assertEquals("mirror-session-1", mirrorMedia.b.sessionId)
-        assertEquals("android_to_mac", mirrorMedia.b.direction)
-        assertEquals(8, mirrorMedia.b.sequence)
-
         val phoneStatusBytes = EnvelopeCodec.encode(
             EnvelopeTypes.PHONE_CALL_STATUS,
             PhoneCallStatusBody(
@@ -262,6 +237,43 @@ class EnvelopeTest {
         assertEquals(null, legacy.b.iconPngBase64)
     }
 
+    @Category(XiaomiOnly::class)
+    @Test
+    fun lyraDialExtrasRoundTrip() {
+        // The bridge-fallback dial carries the Mac's lyra device id so the
+        // Android placeCall writes the official handleRelayDialRequest
+        // relay extras (telecomm.EXTRA_CALL_RELAYED etc.); legacy bodies
+        // without the field decode as null.
+        val relayExtrasAction = EnvelopeCodec.decode<PhoneActionBody>(
+            """{"t":"phone.action","b":{"requestId":"call-2","action":"dial","number":"800","peerDeviceId":"721572C3"}}"""
+                .encodeToByteArray()
+        )
+        assertEquals("721572C3", relayExtrasAction.b.peerDeviceId)
+    }
+
+    @Category(XiaomiOnly::class)
+    @Test
+    fun miLinkMirrorMediaRoundTrip() {
+        val mirrorMediaBytes = EnvelopeCodec.encode(
+            EnvelopeTypes.MILINK_MIRROR_MEDIA,
+            MiLinkMirrorMediaBody(
+                sessionId = "mirror-session-1",
+                direction = "android_to_mac",
+                kind = "rtp",
+                dataBase64 = "gIA=",
+                bytes = 2,
+                sequence = 8,
+                ts = 1783510258
+            )
+        )
+        val mirrorMedia = EnvelopeCodec.decode<MiLinkMirrorMediaBody>(mirrorMediaBytes)
+        assertEquals(EnvelopeTypes.MILINK_MIRROR_MEDIA, mirrorMedia.t)
+        assertEquals("mirror-session-1", mirrorMedia.b.sessionId)
+        assertEquals("android_to_mac", mirrorMedia.b.direction)
+        assertEquals(8, mirrorMedia.b.sequence)
+    }
+
+    @Category(XiaomiOnly::class)
     @Test
     fun miLinkStatusBodyRoundTrips() {
         val bytes = EnvelopeCodec.encode(
@@ -313,6 +325,7 @@ class EnvelopeTest {
         assertEquals("synergy", decoded.b.services.single().serviceName)
     }
 
+    @Category(XiaomiOnly::class)
     @Test
     fun miLinkFrameBodyRoundTrips() {
         val bytes = EnvelopeCodec.encode(
@@ -337,6 +350,7 @@ class EnvelopeTest {
         assertEquals(4, decoded.b.bytes)
     }
 
+    @Category(XiaomiOnly::class)
     @Test
     fun miLinkCommandBodiesRoundTrip() {
         val commandBytes = EnvelopeCodec.encode(

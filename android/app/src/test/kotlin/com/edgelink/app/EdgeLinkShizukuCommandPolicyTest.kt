@@ -1,8 +1,10 @@
 package com.edgelink.app
 
+import com.edgelink.XiaomiOnly
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.experimental.categories.Category
 
 class EdgeLinkShizukuCommandPolicyTest {
     @Test
@@ -112,6 +114,7 @@ class EdgeLinkShizukuCommandPolicyTest {
         )
     }
 
+    @Category(XiaomiOnly::class)
     @Test
     fun allowsExactMiLinkProbeCommands() {
         assertTrue(
@@ -142,6 +145,7 @@ class EdgeLinkShizukuCommandPolicyTest {
         )
     }
 
+    @Category(XiaomiOnly::class)
     @Test
     fun rejectsUnexpectedMiLinkProbeShape() {
         assertFalse(
@@ -172,6 +176,7 @@ class EdgeLinkShizukuCommandPolicyTest {
         )
     }
 
+    @Category(XiaomiOnly::class)
     @Test
     fun allowsOnlyExactMiShareSettingsStartCommand() {
         assertTrue(
@@ -212,6 +217,7 @@ class EdgeLinkShizukuCommandPolicyTest {
         )
     }
 
+    @Category(XiaomiOnly::class)
     @Test
     fun allowsOnlyMirrorBluetoothLogcatProbe() {
         assertTrue(
@@ -393,6 +399,7 @@ class EdgeLinkShizukuCommandPolicyTest {
         )
     }
 
+    @Category(XiaomiOnly::class)
     @Test
     fun allowsExactDistAudioMaintenanceCommands() {
         assertTrue(

@@ -1,9 +1,12 @@
 package com.edgelink.app
 
+import com.edgelink.XiaomiOnly
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.experimental.categories.Category
 
+@Category(XiaomiOnly::class)
 class TurnPacerTest {
     private var nowNs = 1_000_000_000L
 

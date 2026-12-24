@@ -1,12 +1,15 @@
 package com.edgelink.app
 
+import com.edgelink.XiaomiOnly
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.experimental.categories.Category
 
+@Category(XiaomiOnly::class)
 class LyraSeedProtocolTest {
     @Test
     fun validate_acceptsStatusWithDeviceId() {

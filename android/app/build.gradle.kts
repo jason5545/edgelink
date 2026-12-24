@@ -1,4 +1,5 @@
 import javax.inject.Inject
+import org.gradle.api.tasks.testing.Test
 import org.gradle.process.ExecOperations
 
 plugins {
@@ -31,6 +32,16 @@ android {
     // EdgeLink 的 RemoteInputService 會被算進去（2026-12-15）。
     installation {
         installOptions += listOf("-i", "com.android.vending")
+    }
+}
+
+// -Pmi 或 -Pmi=true 才納入小米專用測試，同一個類別裡的共用案例照常執行。
+val includeMiTests = providers.gradleProperty("mi").map { it.isEmpty() || it.toBoolean() }.orElse(false)
+tasks.withType<Test>().configureEach {
+    if (!includeMiTests.get()) {
+        useJUnit {
+            excludeCategories("com.edgelink.XiaomiOnly")
+        }
     }
 }
 

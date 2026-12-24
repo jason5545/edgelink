@@ -15,7 +15,8 @@
 
 ### 程式碼與專案設定
 
-- `[MUST]` macOS code、`mac/project.yml` 或 Mac 測試變更完成前，必須通過完整 Mac 測試套件：
+- `[DEFAULT]` Mac 和 Android 預設只跑共用測試。從專案根目錄執行 `./scripts/test.sh` 可測兩端，只有 `./scripts/test.sh mi` 才加跑小米專用測試（含 Lyra、MiLink、MiShare、鏡像與解鎖）。單跑 Mac 時在下方指令加 `EDGELINK_TESTS=mi`，單跑 Android 時用 `./gradlew test -Pmi`。
+- `[MUST]` macOS code、`mac/project.yml` 或 Mac 測試變更完成前，必須通過預設 Mac 測試套件：
 
   ```sh
   cd mac && xcodebuild -project EdgeLink.xcodeproj -scheme EdgeLinkMacTests -configuration Debug -derivedDataPath /private/tmp/edgelink-test-dd test -parallel-testing-enabled YES -maximum-parallel-testing-workers 4
@@ -23,7 +24,7 @@
 
 - 測試與執行中的 `/Applications/EdgeLinkMac.app` 共存：`XiaomiMirrorMediaLoadTests` 透過 `XiaomiMirrorRTSPDiagnosticSource.officialMPTClientPortOverride` 把 MPT sink 綁到 test port block（prod 固定用 UDP 15550），不需要先 quit app。
 
-- `[MUST]` 新增測試檔後，先在 `mac/` 執行 `xcodegen generate`，再跑完整測試；否則新檔可能不會被 Xcode project 收進去。
+- `[MUST]` 新增 Mac 測試檔後，先在 `mac/` 執行 `xcodegen generate`，再跑所選模式的測試，確保 Xcode 專案包含新檔案。
 - `[MUST]` Android code、Gradle 設定或 Android 測試變更完成前，至少在 `android/` 執行：
 
   ```sh

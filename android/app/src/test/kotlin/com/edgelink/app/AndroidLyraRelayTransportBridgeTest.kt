@@ -1,5 +1,6 @@
 package com.edgelink.app
 
+import com.edgelink.XiaomiOnly
 import com.edgelink.core.EnvelopeCodec
 import com.edgelink.core.EnvelopeTypes
 import com.edgelink.core.RelayDatagram
@@ -16,6 +17,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.experimental.categories.Category
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -28,6 +30,7 @@ import kotlin.io.encoding.ExperimentalEncodingApi
  * mesh/channel endpoint is stand-in'ed by a loopback UDP echo server, so the
  * bridge's relay <-> local datagram plumbing is validated without a device.
  */
+@Category(XiaomiOnly::class)
 class AndroidLyraRelayTransportBridgeTest {
 
     private fun startEchoUdpServer(): DatagramSocket {

@@ -1,5 +1,6 @@
 package com.edgelink.app
 
+import com.edgelink.XiaomiOnly
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -15,6 +16,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.experimental.categories.Category
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -35,6 +37,7 @@ import kotlin.concurrent.thread
  * endpoint as kind=source_rtsp (dataBase64 = base64(ascii "host:port")) and
  * the bridge must dial the hinted endpoint first.
  */
+@Category(XiaomiOnly::class)
 class AndroidCallRelayBridgeTest {
 
     private fun waitFor(timeoutMs: Long = 3_000, condition: () -> Boolean): Boolean {
