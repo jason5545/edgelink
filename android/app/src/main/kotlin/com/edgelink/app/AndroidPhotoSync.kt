@@ -6,8 +6,28 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.provider.MediaStore
 import java.security.MessageDigest
+
+internal object PhotoSyncSource {
+    // Android 10 起提供相對資料夾。舊版傳入完整檔名，先移除儲存空間根目錄和檔名。
+    fun accepts(path: String?, isVideo: Boolean, legacyRoot: String? = null): Boolean {
+        if (path.isNullOrEmpty()) return false
+        val directory = if (legacyRoot == null) {
+            path.removeSuffix("/")
+        } else {
+            val prefix = legacyRoot.trimEnd('/') + "/"
+            if (!path.startsWith(prefix)) return false
+            path.removePrefix(prefix).substringBeforeLast('/', missingDelimiterValue = "")
+        }
+        return when (directory.lowercase()) {
+            "dcim/camera" -> true
+            "pictures/screenshots", "dcim/screenshots" -> !isVideo
+            else -> false
+        }
+    }
+}
 
 class AndroidPhotoSync(
     private val context: Context,
@@ -82,7 +102,12 @@ class AndroidPhotoSync(
         isVideo: Boolean,
         sinceSec: Long
     ): List<MediaItem> {
+        @Suppress("DEPRECATION")
+        val legacyRoot = if (Build.VERSION.SDK_INT < 29) Environment.getExternalStorageDirectory().path else null
+        @Suppress("DEPRECATION")
+        val pathColumn = if (Build.VERSION.SDK_INT >= 29) MediaStore.MediaColumns.RELATIVE_PATH else MediaStore.MediaColumns.DATA
         val projection = arrayOf(
+            pathColumn,
             MediaStore.MediaColumns._ID,
             MediaStore.MediaColumns.DISPLAY_NAME,
             MediaStore.MediaColumns.MIME_TYPE,
@@ -96,6 +121,7 @@ class AndroidPhotoSync(
         val results = mutableListOf<MediaItem>()
         runCatching {
             context.contentResolver.query(collection, projection, selection, args, sort)?.use { cursor ->
+                val pathCol = cursor.getColumnIndexOrThrow(pathColumn)
                 val idCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns._ID)
                 val nameCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
                 val mimeCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.MIME_TYPE)
@@ -103,6 +129,7 @@ class AndroidPhotoSync(
                 val takenCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_TAKEN)
                 val addedCol = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DATE_ADDED)
                 while (cursor.moveToNext()) {
+                    if (!PhotoSyncSource.accepts(cursor.getString(pathCol), isVideo, legacyRoot)) continue
                     val rowId = cursor.getLong(idCol)
                     val bytes = cursor.getLong(sizeCol)
                     if (bytes <= 0L) continue

@@ -179,16 +179,26 @@ final class MacPhotoSyncService: @unchecked Sendable {
         }
     }
 
-    private static func streamedSHA256Hex(fileURL: URL) -> String? {
+    static func streamedSHA256Hex(fileURL: URL) -> String? {
         guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
             return nil
         }
         defer { try? handle.close() }
         var hasher = SHA256()
-        while true {
-            let chunk = try? handle.read(upToCount: 1024 * 1024)
-            guard let chunk, !chunk.isEmpty else { break }
-            hasher.update(data: chunk)
+        do {
+            while true {
+                // FileHandle 的讀取緩衝區可能留到整個匯入工作結束，逐塊釋放。
+                let didRead = try autoreleasepool {
+                    guard let chunk = try handle.read(upToCount: 1024 * 1024), !chunk.isEmpty else {
+                        return false
+                    }
+                    hasher.update(data: chunk)
+                    return true
+                }
+                if !didRead { break }
+            }
+        } catch {
+            return nil
         }
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }

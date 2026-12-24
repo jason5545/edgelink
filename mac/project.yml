@@ -158,6 +158,7 @@ targets:
         type: folder
         buildPhase: resources
       - path: Sources/App/DiagnosticsLog.swift
+      - path: Sources/App/MacPhotoSyncService.swift
       - path: Sources/App/ClipboardSync.swift
       - path: Sources/App/ClipboardThumbnailGenerator.swift
       - path: Sources/App/LANPinnedPhoneIP.swift

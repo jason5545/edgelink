@@ -956,7 +956,7 @@ Blob table（本機，不進 wire）：
 
 ### Photo Sync（Android → Mac）
 
-單向照片/影片同步：Android 掃描 MediaStore 新項目，Mac 挑選未同步的項目拉取，
+單向同步相機照片、相機影片和截圖。Android 掃描 MediaStore 新項目，Mac 挑選未同步的項目拉取，
 驗證後匯入系統「照片」圖庫（進而上傳 iCloud）。檔案大小不受 clipboard blob 的
 8 MB 上限限制，傳輸改為串流落盤。
 
@@ -965,13 +965,17 @@ Blob table（本機，不進 wire）：
 流程：
 
 1. Android（session 建立後自動、或收到 `photo.sync.request`、或使用者手動觸發）
-   掃描 `DATE_ADDED > watermark` 且未被 ack 過的圖片與影片，送 `photo.manifest`。
+   掃描 `DATE_ADDED > watermark` 且未被 ack 過的項目，送 `photo.manifest`。
+   只收 `DCIM/Camera/` 直接存放的圖片與影片，以及 `Pictures/Screenshots/`、
+   `DCIM/Screenshots/` 直接存放的圖片。下載檔、螢幕錄影、子資料夾和路徑不明的項目不列入清單。
+   Android 10 起比對 `RELATIVE_PATH`，舊版從主儲存空間的 `_data` 取得相對資料夾。
    item `id` 為 `img-<mediastore id>` / `vid-<mediastore id>`。
 2. Mac 以本機 SQLite（`synced_photos.item_id`）去重，回 `photo.request` 帶想要的
    `ids`（作為 dispatcher reply）。
 3. Android 依序串流每個檔案：`photo.begin` → N 個 `photo.chunk` → 最後一個 chunk
    `fin=true` 並帶完整檔案的 SHA-256 hex（單趟讀取、邊送邊算）。
-4. Mac 串流寫入暫存檔，收齊 `fin` 後校驗 hash；通過則以 PhotoKit
+4. Mac 串流寫入暫存檔，收齊 `fin` 後逐塊讀回驗證 hash，每塊讀完即釋放緩衝區。
+   讀取失敗視為同步失敗。驗證通過則以 PhotoKit
    （`PHAssetCreationRequest`，保留 `creationDate`）匯入照片圖庫，成功後寫入
    `synced_photos` 並回 `photo.ack`；失敗的 id 放 `failedIds`。
 5. Android 收到 ack：把成功 id 記入 acked set（不再重送）；若無 failed，把
