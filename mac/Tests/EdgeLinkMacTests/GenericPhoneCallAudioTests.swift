@@ -253,6 +253,104 @@ final class GenericPhoneCallAudioSessionTests: XCTestCase {
         XCTAssertTrue(sent.isEmpty)
     }
 
+    func testRoundTripHandoffKeepsOneCallAndNeverMixesMicrophones() throws {
+        let ready = status(PhoneRelayPCMFrame.Event.uplinkReady)
+        let frame = PhoneRelayPCMFrame.frameBytes
+        session.handle(ready)
+        let mic = try XCTUnwrap(factory.source.onPCM)
+        mic(Data(repeating: 1, count: frame + 10))
+        let agent = FakeFactory()
+        session.replaceRoute(with: nil)
+        session.handle(downlink(Data(count: frame)))
+        XCTAssertTrue(session.replaceRoute(with: agent))
+        XCTAssertEqual(factory.finished, 1)
+        XCTAssertTrue(factory.sink.written.isEmpty)
+        session.handle(downlink(Data(repeating: 2, count: frame)))
+        XCTAssertEqual(agent.sink.written.count, 1)
+        let speech = try XCTUnwrap(agent.source.onPCM)
+        mic(Data(repeating: 55, count: frame))
+        speech(Data(repeating: 2, count: frame + 12))
+        let person = FakeFactory()
+        XCTAssertTrue(session.replaceRoute(with: person))
+        session.handle(ready)
+        speech(Data(repeating: 77, count: frame))
+        person.source.onPCM?(Data(repeating: 3, count: frame))
+        session.handle(downlink(Data(count: frame)))
+        session.drainUplinkForTesting()
+        XCTAssertEqual(agent.sink.written.count, 1)
+        XCTAssertEqual(agent.source.stops, 1)
+        XCTAssertEqual(person.source.starts, 1)
+        XCTAssertEqual(person.sink.written.count, 1)
+        XCTAssertEqual(sent.map(\.sessionId), ["s1", "s1", "s1"])
+        XCTAssertEqual(sent.compactMap(\.sequence), [1, 2, 3])
+        XCTAssertEqual(sent.compactMap(PhoneRelayPCMFrame.decode), [1, 2, 3].map { Data(repeating: $0, count: frame) })
+        session.stop(reason: "ended")
+        XCTAssertFalse(session.replaceRoute(with: agent))
+        XCTAssertEqual(agent.source.starts, 1)
+    }
+
+    func testAgentWarmupRequiresCurrentAckAndInterruptionDiscardsOldFrames() throws {
+        final class AgentSource: AgentUplinkControl {
+            let turn = "agent-a"
+            let routeName = "test-agent"
+            var readyCount = 0
+            var discards = 0
+            var push: ((Data) -> Void)?
+            func start(onPCM: @escaping (Data) -> Void) { push = onPCM }
+            func stop() { push = nil }
+            func phoneReady() { readyCount += 1 }
+            func discardSpeech() { discards += 1 }
+        }
+        struct AgentFactory: PhoneCallAudioRouteFactory {
+            let source: AgentSource
+            let speaker: PhoneCallDownlinkSink
+            func makeDownlinkSink() -> PhoneCallDownlinkSink { speaker }
+            func makeUplinkSource() -> PhoneCallUplinkSource? { source }
+        }
+        let agent = AgentSource()
+        func ack(_ epoch: Int) {
+            session.handle(PhoneRelayMediaBody(sessionId: "s1", direction: PhoneRelayPCMFrame.androidToMac,
+                kind: "status", event: PhoneRelayPCMFrame.Event.agentWarm, ts: 0, detail: String(epoch)))
+        }
+        session.handle(status(PhoneRelayPCMFrame.Event.uplinkReady))
+        XCTAssertTrue(sent.isEmpty)
+        session.replaceRoute(with: AgentFactory(source: agent, speaker: FakeSink()))
+        XCTAssertEqual(sent.last?.event, "pcm_agent_reset")
+        XCTAssertEqual(sent.last?.sequence, 1)
+        ack(1)
+        XCTAssertEqual(agent.readyCount, 1)
+        agent.push?(Data(repeating: 10, count: 400))
+        XCTAssertFalse(session.interruptAgent(turn: "old"))
+        XCTAssertTrue(session.interruptAgent(turn: "agent-a"))
+        XCTAssertEqual(agent.discards, 1)
+        XCTAssertEqual(sent.last?.sequence, 2)
+        ack(1)
+        XCTAssertEqual(agent.readyCount, 1)
+        ack(2)
+        XCTAssertEqual(agent.readyCount, 2)
+        let data = Data(repeating: 30, count: PhoneRelayPCMFrame.frameBytes)
+        agent.push?(data)
+        session.drainUplinkForTesting()
+        XCTAssertEqual(sent.compactMap(PhoneRelayPCMFrame.decode), [data])
+        session.replaceRoute(with: FakeFactory())
+        XCTAssertEqual(sent.last?.event, "pcm_agent_stop")
+        XCTAssertEqual(sent.last?.sequence, 3)
+        XCTAssertFalse(session.interruptAgent(turn: "agent-a"))
+        ack(2)
+        XCTAssertEqual(agent.readyCount, 2)
+    }
+
+    func testHandoffBeforeUplinkReadyDoesNotStartEitherMicrophoneEarly() {
+        let agent = FakeFactory()
+        session.handle(status(PhoneRelayPCMFrame.Event.downlinkStarted))
+        session.replaceRoute(with: agent)
+        XCTAssertEqual(factory.source.starts, 0)
+        XCTAssertEqual(agent.source.starts, 0)
+        session.handle(status(PhoneRelayPCMFrame.Event.uplinkReady))
+        XCTAssertEqual(agent.source.starts, 1)
+        XCTAssertEqual(session.state, .duplex)
+    }
+
     func testPhoneUplinkFailureStopsOnlyTheSource() {
         session.handle(status(PhoneRelayPCMFrame.Event.uplinkReady))
         session.handle(status(PhoneRelayPCMFrame.Event.uplinkFailed))

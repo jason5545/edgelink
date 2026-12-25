@@ -345,10 +345,12 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
             sendEnvelope(EnvelopeTypes.PHONE_ACTION_RESULT, result)
         },
         onPhoneRelayMedia = { body ->
-            if (body.kind == PhoneRelayPcm.KIND) {
-                genericCallAudio.onUplinkMedia(body)
-            } else {
-                AndroidCallRelayBridge.handleMedia(body)
+            when {
+                body.kind == PhoneRelayPcm.KIND -> genericCallAudio.onUplinkMedia(body)
+                body.kind == "status" && (body.event == PhoneRelayPcm.EVENT_AGENT_RESET ||
+                    body.event == PhoneRelayPcm.EVENT_AGENT_STOP) ->
+                    genericCallAudio.onAgentControl(body, EdgeLinkInCallService.isMutedForAgent())
+                else -> AndroidCallRelayBridge.handleMedia(body)
             }
         },
         onMacSleep = {
@@ -635,6 +637,7 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
         if (callAudioBackend != CallAudioBackend.AOSP_TELEPHONY) {
             return
         }
+        EdgeLinkInCallService.clearAgentMute(reason)
         scope.launch(Dispatchers.IO) { genericCallAudio.disarm(reason) }
     }
 
@@ -645,6 +648,8 @@ class EdgeLinkController(context: Context) : EdgeLinkActions {
         if (callAudioBackend != CallAudioBackend.AOSP_TELEPHONY) {
             return
         }
+        // The call is left to the user: give the mic back if an agent muted it.
+        EdgeLinkInCallService.clearAgentMute("secure_channel_lost:$reason")
         scope.launch(Dispatchers.IO) { genericCallAudio.onSecureChannelLost(reason) }
     }
 

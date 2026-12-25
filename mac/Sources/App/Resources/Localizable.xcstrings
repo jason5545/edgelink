@@ -617,7 +617,513 @@
         }
       }
     },
-    "客服按鍵": {
+    "本人通話": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Personal Call"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本人通話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本人通话"
+          }
+        }
+      }
+    },
+    "代理已就緒": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Ready"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント待機中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理已就绪"
+          }
+        }
+      }
+    },
+    "代理尚未就緒": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Not Ready"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント未待機"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理尚未就绪"
+          }
+        }
+      }
+    },
+    "代理未連線": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Offline"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェント未接続"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理未连接"
+          }
+        }
+      }
+    },
+    "代理通話連線中": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting Agent Call"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理通話に接続中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在连接代理通话"
+          }
+        }
+      }
+    },
+    "正在切換至代理通話": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching to Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理通話に切り替え中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在切换至代理通话"
+          }
+        }
+      }
+    },
+    "正在切換至本人通話": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Switching to Personal Call"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本人通話に切り替え中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "正在切换至本人通话"
+          }
+        }
+      }
+    },
+    "代理通話": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent Call"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理通話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理通话"
+          }
+        }
+      }
+    },
+    "全程代理通話": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent-Led Call"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全自動の代理通話"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "全程代理通话"
+          }
+        }
+      }
+    },
+    "麥克風已靜音": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mic Muted"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "マイク消音中"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "麦克风已静音"
+          }
+        }
+      }
+    },
+    "切換至本人通話": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Take Over Call"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本人通話に切り替える"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换至本人通话"
+          }
+        }
+      }
+    },
+    "切換至代理通話": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Transfer Call to Agent"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理通話に切り替える"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "切换至代理通话"
+          }
+        }
+      }
+    },
+    "停止代理通話並恢復使用本人麥克風。通話不會中斷。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resume using your microphone without ending the call. The agent stops listening and speaking."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話を継続したまま、エージェントの送受話を停止し、本人のマイクに切り替えます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止代理通话并恢复使用本人麦克风。通话不会中断。"
+          }
+        }
+      }
+    },
+    "由代理接續通話。本人麥克風將靜音，Mac 仍會播放對方的語音。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The agent takes over. Your microphone is muted and you can still hear the other party on your Mac."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントに通話を引き継ぎます。本人のマイクは消音になり、相手の音声は引き続き Mac で聞けます。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "由代理接管通话。本人麦克风将静音，Mac 仍会播放对方的语音。"
+          }
+        }
+      }
+    },
+    "請先在 T3 指示代理待命。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ask the agent in T3 to wait for the call transfer."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "T3 でエージェントに通話の引き継ぎを待つよう指示してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请先在 T3 指示代理待命。"
+          }
+        }
+      }
+    },
+    "通話音訊異常。請使用手機通話。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call audio is unavailable. Use your phone to continue the call."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話音声に問題があります。携帯電話で通話を続けてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话音频异常。请使用手机通话。"
+          }
+        }
+      }
+    },
+    "無法啟用 Mac 通話音訊。請使用手機通話。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t start call audio on this Mac. Use your phone to continue the call."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Mac で通話音声を開始できません。携帯電話で通話を続けてください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法启用 Mac 通话音频。请使用手机通话。"
+          }
+        }
+      }
+    },
+    "無法確認手機麥克風狀態。請使用 Mac 麥克風。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t confirm the phone microphone status. Use your Mac microphone."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "携帯電話のマイクの状態を確認できません。Mac のマイクを使用してください。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认手机麦克风状态。请使用 Mac 麦克风。"
+          }
+        }
+      }
+    },
+    "無法確認手機是否已靜音。已恢復本人通話。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Can’t confirm the phone is muted. Personal call mode restored."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "携帯電話の消音を確認できないため、本人通話に戻りました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认手机是否已静音。已恢复本人通话。"
+          }
+        }
+      }
+    },
+    "代理連線中斷。已恢復本人通話。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Agent disconnected. Personal call mode restored."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "エージェントとの接続が切れたため、本人通話に戻りました。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "代理连接中断。已恢复本人通话。"
+          }
+        }
+      }
+    },
+    "已傳送按鍵：%@": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Keys Sent: %@"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "送信済みのキー：%@"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已发送按键：%@"
+          }
+        }
+      }
+    },
+    "顯示本次通話最近傳送的 16 個按鍵。": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Show the last 16 keys sent during this call."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "この通話で最後に送信した 16 個のキーを表示します。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "显示本次通话最近发送的 16 个按键。"
+          }
+        }
+      }
+    },
+    "通話回音消除": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Call Echo Cancellation"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通話のエコー除去"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "通话回声消除"
+          }
+        }
+      }
+    },
+    "通話按鍵": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2773,7 +3279,7 @@
         }
       }
     },
-    "請填電話號碼": {
+    "請輸入電話號碼": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2795,7 +3301,7 @@
         }
       }
     },
-    "通話中才能送按鍵": {
+    "僅限通話期間傳送按鍵音": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2817,29 +3323,29 @@
         }
       }
     },
-    "請輸入客服按鍵": {
+    "請輸入數字、星號或井字號": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter Keypad Tones"
+            "value": "Enter a digit, asterisk, or number sign."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "キーパッドを入力してください"
+            "value": "数字、アスタリスク、またはシャープを入力してください。"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "请输入客服按键"
+            "value": "请输入数字、星号或井号。"
           }
         }
       }
     },
-    "電話目前不可用": {
+    "暫時無法使用通話功能": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2949,7 +3455,7 @@
         }
       }
     },
-    "手機通話接到 Mac 中": {
+    "正在將通話轉至 Mac": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2971,7 +3477,7 @@
         }
       }
     },
-    "手機通話已接到 Mac": {
+    "通話已轉至 Mac": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -2993,7 +3499,7 @@
         }
       }
     },
-    "接手機通話失敗": {
+    "無法將通話轉至 Mac": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3213,7 +3719,7 @@
         }
       }
     },
-    "按鍵中": {
+    "正在傳送按鍵音": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3323,7 +3829,7 @@
         }
       }
     },
-    "按鍵失敗": {
+    "按鍵音傳送失敗": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3367,7 +3873,7 @@
         }
       }
     },
-    "撥號已送出": {
+    "已送出撥號要求": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3389,7 +3895,7 @@
         }
       }
     },
-    "接聽已送出": {
+    "已送出接聽要求": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3411,7 +3917,7 @@
         }
       }
     },
-    "掛斷已送出": {
+    "已送出掛斷要求": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3433,7 +3939,7 @@
         }
       }
     },
-    "按鍵已送出": {
+    "已傳送按鍵音": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3455,7 +3961,7 @@
         }
       }
     },
-    "電話操作已送出": {
+    "已送出通話操作要求": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -3543,7 +4049,7 @@
         }
       }
     },
-    "按鍵失敗：%@": {
+    "按鍵音傳送失敗：%@": {
       "localizations": {
         "en": {
           "stringUnit": {

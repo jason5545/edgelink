@@ -76,6 +76,10 @@ private struct MenuBarPopover: View {
             if runtime.isPairing {
                 PairingPanel(runtime: runtime)
             } else {
+                if runtime.isPhoneCallActive && (runtime.callAudioReady || runtime.callHandoff.turn != nil || !runtime.handoffNotice.isEmpty) {
+                    CallHandoffPanel(runtime: runtime)
+                    Divider()
+                }
                 Picker("分類", selection: $selectedSection) {
                     ForEach(MenuBarSection.allCases) { section in
                         Text(section.title).tag(section)
@@ -567,6 +571,77 @@ private final class LiveDTMFKeyMonitor {
     }
 }
 
+/// Keep the same large target in every menu section, away from Hang Up.
+private struct CallHandoffPanel: View {
+    @ObservedObject var runtime: EdgeLinkRuntime
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                switch runtime.callHandoff.phase {
+                case .person:
+                    Label("本人通話", systemImage: "person.wave.2")
+                    Spacer()
+                    Group {
+                        if runtime.agentWaiting {
+                            Text("代理已就緒")
+                        } else if runtime.agentServiceReady {
+                            Text("代理尚未就緒")
+                        } else {
+                            Text("代理未連線")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                case .waitingForAudio, .muting:
+                    if runtime.callHandoff.mode == .direct {
+                        Label("代理通話連線中", systemImage: "hourglass")
+                    } else {
+                        Label("正在切換至代理通話", systemImage: "hourglass")
+                    }
+                case .agent:
+                    if runtime.callHandoff.mode == .direct {
+                        Label("全程代理通話", systemImage: "waveform")
+                    } else {
+                        Label("代理通話", systemImage: "waveform")
+                    }
+                    Spacer()
+                    Text("麥克風已靜音").font(.caption).foregroundStyle(.secondary)
+                case .unmuting:
+                    Label("正在切換至本人通話", systemImage: "mic")
+                }
+            }
+            .accessibilityElement(children: .combine)
+            if runtime.callHandoff.turn != nil {
+                Button {
+                    runtime.takeBackCall()
+                } label: {
+                    Label("切換至本人通話", systemImage: "mic.fill").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .help("停止代理通話並恢復使用本人麥克風。通話不會中斷。")
+            } else {
+                Button {
+                    runtime.handCallToAgent()
+                } label: {
+                    Label("切換至代理通話", systemImage: "waveform").frame(maxWidth: .infinity)
+                }
+                .controlSize(.large)
+                .disabled(!runtime.agentServiceReady || !runtime.callAudioReady || runtime.callHandoff.phase != .person)
+                .help("由代理接續通話。本人麥克風將靜音，Mac 仍會播放對方的語音。")
+                if runtime.callHandoff.phase == .person && runtime.agentServiceReady && !runtime.agentWaiting {
+                    Text("請先在 T3 指示代理待命。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !runtime.handoffNotice.isEmpty {
+                Text(runtime.handoffNotice).font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 private struct PhoneControlPanel: View {
     @ObservedObject var runtime: EdgeLinkRuntime
     @State private var phoneNumber = ""
@@ -606,7 +681,7 @@ private struct PhoneControlPanel: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                TextField(runtime.isPhoneCallActive ? "客服按鍵" : "電話號碼", text: $phoneNumber)
+                TextField(runtime.isPhoneCallActive ? LocalizedStringKey("通話按鍵") : LocalizedStringKey("電話號碼"), text: $phoneNumber)
                     .textFieldStyle(.roundedBorder)
                     .focused($phoneFieldFocused)
                     .onSubmit {
@@ -643,12 +718,12 @@ private struct PhoneControlPanel: View {
             }
 
             if runtime.isPhoneCallActive && !sentToneTrail.isEmpty {
-                Text("已送：\(sentToneTrail)")
+                Text("已傳送按鍵：\(sentToneTrail)")
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .help("本次通話最近送出的按鍵（最多保留 16 個）")
+                    .help("顯示本次通話最近傳送的 16 個按鍵。")
             }
 
             if !runtime.phoneCallStatus.isEmpty {

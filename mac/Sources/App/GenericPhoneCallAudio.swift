@@ -7,7 +7,7 @@ import Foundation
 // (phone.relay.media kind=pcm) and accepts the uplink in the same shape.
 // Where the audio goes and where the uplink comes from are pluggable:
 // speaker/microphone in the product, WAV files in the isolated test instance,
-// and later an agent (whisper in, TTS out).
+// or a local call agent (downlink to ASR, reply on the uplink).
 
 /// Destination of the downlink (far end → Mac). PCM s16le, 16 kHz, mono.
 protocol PhoneCallDownlinkSink: AnyObject {
@@ -23,6 +23,13 @@ protocol PhoneCallUplinkSource: AnyObject {
     var routeName: String { get }
     func start(onPCM: @escaping (Data) -> Void) throws
     func stop()
+}
+
+/// 代理發話時才啟用手機端的暖機與中止控制。
+protocol AgentUplinkControl: PhoneCallUplinkSource {
+    var turn: String { get }
+    func discardSpeech()
+    func phoneReady()
 }
 
 /// Chooses the sink/source pair for one call.
@@ -81,7 +88,10 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
     }
 
     let sessionId: String
-    private let factory: PhoneCallAudioRouteFactory
+    private var factory: PhoneCallAudioRouteFactory?
+    private var downlinkReady = false
+    private var uplinkReady = false
+    private let discardPending: () -> Void
     private let send: (PhoneRelayMediaBody) -> Void
     private let clock: () -> Int64
     private(set) var state = State.idle
@@ -89,22 +99,25 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
     private var source: PhoneCallUplinkSource?
     private var framer = PhoneRelayPCMFramer()
     private var uplinkSequence = 0
+    private var controlEpoch = 0
     private var downlinkFrames = 0
     private var rejectedFrames = 0
     private var uplinkFailed = false
     /// Guarded by uplinkQueue: frames produced after stop are dropped.
-    private var uplinkActive = false
+    private var sourceGeneration: UInt64 = 0
     /// Serializes uplink frames produced on the source's thread.
     private let uplinkQueue = DispatchQueue(label: "EdgeLink.GenericPhoneCallAudio.uplink")
 
     init(
         sessionId: String,
-        factory: PhoneCallAudioRouteFactory,
+        factory: PhoneCallAudioRouteFactory?,
+        discardPending: @escaping () -> Void = {},
         send: @escaping (PhoneRelayMediaBody) -> Void,
         clock: @escaping () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000) }
     ) {
         self.sessionId = sessionId
         self.factory = factory
+        self.discardPending = discardPending
         self.send = send
         self.clock = clock
     }
@@ -135,6 +148,10 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
         case PhoneRelayPCMFrame.Event.uplinkReady:
             startSinkIfNeeded()
             startSourceIfNeeded()
+        case PhoneRelayPCMFrame.Event.agentWarm:
+            if controlEpoch > 0, body.detail == String(controlEpoch) {
+                (source as? AgentUplinkControl)?.phoneReady()
+            }
         case PhoneRelayPCMFrame.Event.uplinkFailed:
             uplinkFailed = true
             stopSource(reason: "phone_uplink_failed")
@@ -145,14 +162,33 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
         }
     }
 
+    // Keep the SIM call, sender, readiness and sequence across speaker changes.
+    // A nil route suspends both directions while the phone confirms mute.
+    @discardableResult
+    func replaceRoute(with next: PhoneCallAudioRouteFactory?) -> Bool {
+        guard state != .stopped else { return false }
+        releaseRoute(reason: "handoff")
+        state = .idle
+        factory = next
+        guard next != nil else { return true }
+        if downlinkReady { startSinkIfNeeded() }
+        if uplinkReady { startSourceIfNeeded() }
+        return (!downlinkReady || sink != nil) && (!uplinkReady || source != nil)
+    }
+
+    private func releaseRoute(reason: String) {
+        stopSource(reason: reason)
+        sink?.stop()
+        sink = nil
+        factory?.finish()
+        factory = nil
+    }
+
     func stop(reason: String) {
         guard state != .stopped else {
             return
         }
-        stopSource(reason: reason)
-        sink?.stop()
-        sink = nil
-        factory.finish()
+        releaseRoute(reason: reason)
         state = .stopped
         DiagnosticsLog.info(
             "callaudio.mac.stopped sessionId=\(sessionId) reason=\(reason) " +
@@ -180,7 +216,8 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
     }
 
     private func startSinkIfNeeded() {
-        guard sink == nil, state != .stopped else {
+        downlinkReady = true
+        guard let factory, sink == nil, state != .stopped else {
             return
         }
         let newSink = factory.makeDownlinkSink()
@@ -197,27 +234,32 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
     }
 
     private func startSourceIfNeeded() {
-        guard source == nil, !uplinkFailed, state != .stopped else {
+        uplinkReady = true
+        guard let factory, source == nil, !uplinkFailed, state != .stopped else {
             return
         }
         guard let newSource = factory.makeUplinkSource() else {
             DiagnosticsLog.warn("callaudio.mac.uplink_unavailable sessionId=\(sessionId)")
             return
         }
-        uplinkQueue.sync {
+        let generation = uplinkQueue.sync {
             framer.reset()
-            uplinkSequence = 0
-            uplinkActive = true
+            sourceGeneration &+= 1
+            return sourceGeneration
         }
         do {
             try newSource.start { [weak self] pcm in
-                self?.enqueueUplink(pcm)
+                self?.enqueueUplink(pcm, generation: generation)
             }
             source = newSource
+            if newSource is AgentUplinkControl {
+                signalAgentUplink(PhoneRelayPCMFrame.Event.agentReset)
+            }
             state = .duplex
             DiagnosticsLog.info("callaudio.mac.uplink_started sessionId=\(sessionId) route=\(newSource.routeName)")
         } catch {
-            uplinkQueue.sync { uplinkActive = false }
+            uplinkQueue.sync { sourceGeneration &+= 1 }
+            newSource.stop()
             DiagnosticsLog.error("callaudio.mac.uplink_start_failed sessionId=\(sessionId)", error)
         }
     }
@@ -228,10 +270,14 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
         }
         source = nil
         uplinkQueue.sync {
-            uplinkActive = false
+            sourceGeneration &+= 1
             framer.reset()
         }
+        discardPending()
         activeSource.stop()
+        if activeSource is AgentUplinkControl {
+            signalAgentUplink(PhoneRelayPCMFrame.Event.agentStop)
+        }
         if state == .duplex {
             state = .downlink
         }
@@ -240,9 +286,30 @@ final class GenericPhoneCallAudioSession: @unchecked Sendable {
         )
     }
 
-    private func enqueueUplink(_ pcm: Data) {
+    // 控制訊息與語音共用同一個有序傳送佇列。舊的暖機回覆不能套用到下一句。
+    private func signalAgentUplink(_ event: String) {
+        controlEpoch += 1
+        send(PhoneRelayMediaBody(
+            sessionId: sessionId, direction: PhoneRelayPCMFrame.macToAndroid, kind: "status",
+            sequence: controlEpoch, event: event, ts: clock()
+        ))
+    }
+
+    @discardableResult
+    func interruptAgent(turn: String) -> Bool {
+        guard let agent = source as? AgentUplinkControl, agent.turn == turn else { return false }
+        agent.discardSpeech()
+        uplinkQueue.sync {
+            framer.reset()
+            discardPending()
+            signalAgentUplink(PhoneRelayPCMFrame.Event.agentReset)
+        }
+        return true
+    }
+
+    private func enqueueUplink(_ pcm: Data, generation: UInt64) {
         uplinkQueue.async { [weak self] in
-            guard let self, self.uplinkActive else { return }
+            guard let self, generation == self.sourceGeneration else { return }
             for frame in self.framer.append(pcm) {
                 self.uplinkSequence += 1
                 guard let body = PhoneRelayPCMFrame.encode(

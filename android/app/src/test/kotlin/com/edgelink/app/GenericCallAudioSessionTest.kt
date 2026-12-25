@@ -16,6 +16,8 @@ import java.util.concurrent.CopyOnWriteArrayList
 class GenericCallAudioSessionTest {
     private class FakeEngine(var startFailure: String? = null) : CallAudioEngine {
         var starts = 0
+        val epochs = mutableListOf<Int>()
+        override fun resetUplink(epoch: Int) { epochs.add(epoch) }
         val stops = CopyOnWriteArrayList<String>()
         val uplink = CopyOnWriteArrayList<ByteArray>()
         var callbacks: CallAudioEngineCallbacks? = null
@@ -185,5 +187,28 @@ class GenericCallAudioSessionTest {
         assertFalse(session.isRunning)
         assertEquals(PhoneRelayPcm.EVENT_AUDIO_FAILED, sent.last().event)
         assertEquals("not_in_call mode=0", sent.last().detail)
+    }
+
+    @Test
+    fun onlyCurrentMutedAgentCanWarmAndOnlyCurrentEpochCanAcknowledge() = runBlocking {
+        session.arm("s1", "dial")
+        session.onCallActiveChanged(true)
+        val start = PhoneRelayMediaBody(sessionId = "s1", direction = PhoneRelayPcm.MAC_TO_ANDROID,
+            kind = "status", sequence = 1, event = PhoneRelayPcm.EVENT_AGENT_RESET, ts = 0)
+        session.onAgentControl(start, false)
+        session.onAgentControl(start.copy(sessionId = "old"), true)
+        session.onAgentControl(start.copy(direction = PhoneRelayPcm.ANDROID_TO_MAC), true)
+        assertTrue(engine.epochs.isEmpty())
+        session.onAgentControl(start, true)
+        session.onAgentControl(start.copy(sequence = 2), true)
+        engine.callbacks!!.onEvent("uplink_warm:1")
+        engine.callbacks!!.onEvent("uplink_warm:2")
+        session.onAgentControl(start.copy(sequence = 3, event = PhoneRelayPcm.EVENT_AGENT_STOP), false)
+        engine.callbacks!!.onEvent("uplink_warm:2")
+        session.onAgentControl(start, true)
+        session.onSecureChannelLost("test")
+        session.onAgentControl(start.copy(sequence = 4), true)
+        assertEquals(listOf(1, 2, 0), engine.epochs)
+        assertEquals(listOf("2"), sent.filter { it.event == PhoneRelayPcm.EVENT_AGENT_WARM }.map { it.detail })
     }
 }

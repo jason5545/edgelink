@@ -601,8 +601,8 @@ Android 不在 placeCall 帶小米的 relay extras。
   IN_CALL → 整個停掉並回 `pcm_audio_failed`；上行 `setPreferredDevice` 失敗、
   routedDevice 不是 TYPE_TELEPHONY、或持續寫入但 playbackHead 不動 → 只停上行並回
   `pcm_uplink_failed`，下行照常。
-- 上行 600 ms 收不到 frame 就釋放 track（`uplink_stopped:starved`）；secure channel
-  一斷，Android 立刻停掉整個 session。通話本身留給使用者，EdgeLink 不會因此掛斷。
+- 本人通話上行 600 ms 未收到音框就釋放音軌。代理模式的手機端暖機規則見下文。
+  安全連線中斷時 Android 停止音訊接力，通話留給使用者，EdgeLink 不會因此掛斷。
 - 不寫任何錄音檔；log 只記計數與事件，不記音訊內容與完整電話號碼。
 
 Envelope（雙向同格式，`direction` 區分）：
@@ -640,6 +640,52 @@ envelope 經單一序列 sender 送出，保證順序。
 算出的值）。測完要部署不帶旗標的 build。用不同 bundle ID 後綴
 （`EDGELINK_BUNDLE_SUFFIX=.xxx`）直接啟動的 debug build 有自己的 identity、
 Application Support 目錄與 log，並關掉小米整合，不會跟已安裝的 app 搶 relay host。
+
+#### 本人通話與代理通話
+
+Mac 的 AOSP 通話接力提供兩種代理通話方式。由誰開始通話，決定是否需要手動切換。
+身分驗證只在對方要求本人驗證時進行。
+
+- **全程代理通話**（`call_mode=direct`）　使用者授權代理全程處理時，例如訂外送，
+  代理透過 T3 呼叫 `call_dial` 或 `call_answer`，接通後直接應答，完成任務後掛斷。
+  不需等待本人交接。撥號仍受允許清單限制。
+- **通話中轉交**（`call_mode=handoff`）　本人從 Mac 撥號或接聽時，預設為「本人通話」。
+  代理在 T3 呼叫 `call_wait_for_handoff` 待命，每次最長 60 秒，逾時可繼續等候。
+  待命期間不接收音訊。選單顯示「代理已就緒」後，按「切換至代理通話」即可轉交。
+  手機確認靜音指令成功後，代理才會收到對方的語音。Mac 仍會播放對方的語音。
+
+兩種模式都可以按「切換至本人通話」或由代理呼叫 `call_return_to_person` 接回同一通電話。
+切回時，系統清除尚未送出的代理語音與待辨識片段，恢復本人麥克風。再次轉交需由本人操作。
+手機未確認靜音、代理服務斷線或更換程序時，系統會恢復本人通話。若 T3 停止回應而本機
+服務仍連線，請使用切換按鈕。切換不會啟動 T3 對話或指定模型。
+
+手機直接接聽且未建立 Mac 音訊接力的通話，以及小米 MiLink 通話，均不顯示切換按鈕。
+
+Mac 與本機代理在 `agent-bridge.sock` 交換 `hello`、`register`（`handoffVersion=1`）。
+每次交給代理都建立新的 `turn`，僅這次授權能送按鍵、掛斷、交回或傳送上行語音。
+框架格式為 1 位元組類型、4 位元組大端序長度、內容。類型 1 是 JSON，2 是下行 PCM，
+4 是本輪 UUID 的 36 個 ASCII 位元組加上行 PCM，舊的類型 3 不再接受。Mac 到手機沿用
+原本的 `relaySessionId` 與遞增的音訊序號。切換不重撥，也不傳送本人通話期間的語音給代理。
+
+全程代理通話沿用測試時間上限。切回本人通話時，系統取消計時器，之後再轉交代理也不會
+重啟原計時器。通話模式切換不會變更允許清單。
+
+#### 即時代理通話的中止與回驗
+
+- 對方停頓 400 ms 時先開始辨識。回傳 `call_listen` 結果時一併提供 `heard_revision`。
+  代理把它帶入 `call_say` 或 `call_dtmf`。若有補充，或有待處理、辨識中或未讀的語句，
+  回覆 `listen_again`，代理應再聽取更正。若 `clarification_needed` 為真，請對方重述。
+- 合成可與等待重疊。送出前確認同一輪通話、同一版語句、對方已停頓至少 800 ms。
+  以收到的音框計算停頓。對方開始說話會取消合成，播放中則另發 `clear_uplink`。
+  不能撤回已經播出或仍在網路上傳輸的語音。
+- 每次發話的所有句子都必須通過逐句回驗。比對時統一標點和等值數字寫法，保留
+  前導零、小數及否定詞。任一句重試後仍有差異，回覆 `speech_unverified`，整次不播放。
+  回驗只比對預定文字與語音辨識結果，無法判斷訂單內容是否符合使用者原意。
+- Mac 透過同一條有序的 `phone.relay.media` 上行傳送 `kind=status` 控制訊息，
+  每個工作階段的 `sequence` 遞增。`pcm_agent_reset` 清除舊音訊，手機確認代理靜音
+  後在本機填入靜音維持音軌。僅在路由和播放進度確認後回覆 `pcm_agent_warm`，
+  `detail` 帶回控制序號。收到相符的回覆後，代理才省略 500 ms 前置靜音。
+  `pcm_agent_stop` 終止暖機並清空手機佇列。切換至本人時也會撤銷舊輪次。
 
 #### Xiaomi 鏡像 KCP-over-TURN 媒體（`milink.mirror.rtc.*`）
 

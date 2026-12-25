@@ -22,4 +22,7 @@ interface IEdgeLinkShizukuService {
     void stopCallAudio(String reason) = 10;
 
     String callAudioStatus() = 11;
+
+    // 和 writeCallUplink 共用同一條有序的 oneway 管道。0 停止暖機。
+    oneway void resetCallUplink(int epoch) = 12;
 }

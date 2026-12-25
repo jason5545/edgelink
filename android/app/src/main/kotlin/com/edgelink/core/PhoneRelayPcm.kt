@@ -32,6 +32,9 @@ object PhoneRelayPcm {
     // kind=status events emitted by the Android generic backend.
     const val EVENT_DOWNLINK_STARTED = "pcm_downlink_started"
     const val EVENT_UPLINK_READY = "pcm_uplink_ready"
+    const val EVENT_AGENT_RESET = "pcm_agent_reset"
+    const val EVENT_AGENT_STOP = "pcm_agent_stop"
+    const val EVENT_AGENT_WARM = "pcm_agent_warm"
     const val EVENT_AUDIO_STOPPED = "pcm_audio_stopped"
     const val EVENT_AUDIO_FAILED = "pcm_audio_failed"
     /** Uplink refused or stalled (fail-closed); downlink keeps running. */

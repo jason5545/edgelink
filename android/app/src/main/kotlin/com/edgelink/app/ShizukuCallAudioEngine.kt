@@ -51,6 +51,10 @@ class ShizukuCallAudioEngine(context: Context) : CallAudioEngine {
         runCatching { bound.writeCallUplink(pcm) }
     }
 
+    override fun resetUplink(epoch: Int) {
+        runCatching { service?.resetCallUplink(epoch) }
+    }
+
     override suspend fun stop(reason: String) = withContext(Dispatchers.IO) {
         val bound = service
         service = null

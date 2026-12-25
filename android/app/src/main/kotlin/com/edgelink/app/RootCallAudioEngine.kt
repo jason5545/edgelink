@@ -9,8 +9,6 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import com.edgelink.core.PhoneRelayPcm
-import java.util.concurrent.ArrayBlockingQueue
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
@@ -56,6 +54,40 @@ internal object CallAudioRouteGuard {
         "${direction}_${verdict.name.lowercase()}"
 }
 
+// 暖機只屬於目前這輪代理通話。確認音軌已正確路由並持續播放，才可省略冷啟動保護。
+internal class AgentUplinkWarmup {
+    private var epoch = 0
+    private var confirmed = false
+    val enabled get() = epoch > 0
+
+    fun reset(value: Int) {
+        epoch = value
+        confirmed = false
+    }
+
+    fun needsSilence(written: Long, head: Long): Boolean =
+        enabled && written - head < 3L * PhoneRelayPcm.FRAME_SAMPLES
+
+    fun confirmProgress(head: Long, previous: Long): Int? {
+        if (!enabled || confirmed || head <= previous) return null
+        confirmed = true
+        return epoch
+    }
+}
+
+// 非阻塞寫入可能只接受半個音框。最多等半個音框，不長時間阻塞取消或切換指令。
+internal fun writeCallFrame(frame: ByteArray, write: (Int, Int) -> Int): Int {
+    var offset = 0
+    repeat(6) { attempt ->
+        if (attempt > 0) Thread.sleep(4)
+        val count = write(offset, frame.size - offset)
+        if (count < 0) return count
+        offset += count
+        if (offset == frame.size) return offset
+    }
+    return offset
+}
+
 /** Where [RootCallAudioEngine] delivers downlink frames and events. */
 internal interface CallAudioOutput {
     fun onDownlinkFrame(pcm: ByteArray)
@@ -80,8 +112,7 @@ internal interface CallAudioOutput {
  * - start is refused unless the audio mode is MODE_IN_CALL;
  * - capture stops by itself when the mode leaves IN_CALL;
  * - nothing is written to disk; logs carry counters only, never audio;
- * - uplink starvation (no frame for [UPLINK_STARVE_MS]) releases the track,
- *   so a dead secure channel stops the uplink even before the app notices;
+ * - 一般通話逾時釋放音軌。代理期間只在手機端補靜音，交回、結束或連線中斷即清除。
  * - the helper exits when its stdin closes, so the death of the Shizuku
  *   service (or of the app, which the service watches) stops everything.
  */
@@ -109,7 +140,7 @@ internal class RootCallAudioEngine {
     private var record: AudioRecord? = null
     private var downlinkThread: Thread? = null
     private var uplinkThread: Thread? = null
-    private var uplinkQueue: ArrayBlockingQueue<ByteArray>? = null
+    private var uplinkQueue: CallUplinkQueue? = null
 
     private val downlinkFrames = AtomicLong(0)
     private val uplinkFramesIn = AtomicLong(0)
@@ -188,7 +219,7 @@ internal class RootCallAudioEngine {
         }
 
         val myGeneration: Long
-        val queue = ArrayBlockingQueue<ByteArray>(UPLINK_QUEUE_FRAMES)
+        val queue = CallUplinkQueue(UPLINK_QUEUE_FRAMES)
         synchronized(lock) {
             generation += 1
             myGeneration = generation
@@ -217,11 +248,11 @@ internal class RootCallAudioEngine {
         }
         val queue = synchronized(lock) { uplinkQueue } ?: return
         uplinkFramesIn.incrementAndGet()
-        if (!queue.offer(pcm)) {
-            queue.poll()
-            uplinkFramesDropped.incrementAndGet()
-            queue.offer(pcm)
-        }
+        if (!queue.offer(pcm)) uplinkFramesDropped.incrementAndGet()
+    }
+
+    fun resetUplink(epoch: Int) {
+        synchronized(lock) { uplinkQueue }?.reset(epoch)
     }
 
     fun stop(reason: String) {
@@ -338,7 +369,7 @@ internal class RootCallAudioEngine {
         }
     }
 
-    private fun runUplink(myGeneration: Long, queue: ArrayBlockingQueue<ByteArray>) {
+    private fun runUplink(myGeneration: Long, queue: CallUplinkQueue) {
         var track: AudioTrack? = null
         var refused = false
         var headAtLastCheck = 0L
@@ -347,14 +378,32 @@ internal class RootCallAudioEngine {
         var playing = false
         var prebufferedSamples = 0L
         val prebufferTarget = (PhoneRelayPcm.SAMPLE_RATE * UPLINK_PREBUFFER_MS / 1_000).toLong()
+        val warm = AgentUplinkWarmup()
+        val silence = ByteArray(PhoneRelayPcm.FRAME_BYTES)
+        var trackSamples = 0L
         try {
             while (isCurrent(myGeneration)) {
-                val frame = try {
-                    queue.poll(UPLINK_STARVE_MS, TimeUnit.MILLISECONDS)
+                val packet = try {
+                    val timeout = when {
+                        refused || !warm.enabled -> UPLINK_STARVE_MS
+                        playing -> 20L
+                        else -> 0L
+                    }
+                    queue.poll(timeout)
                 } catch (_: InterruptedException) {
                     return
                 }
-                if (frame == null) {
+                if (packet?.type == CallAudioPipeProtocol.TYPE_RESET) {
+                    val epoch = packet.payload.decodeToString().toIntOrNull() ?: continue
+                    // 所有 AudioTrack 操作都在本執行緒，清除和寫入不會交錯。
+                    releaseTrack(track)
+                    track = null
+                    playing = false
+                    warm.reset(epoch)
+                    uplinkState = if (refused) "refused" else "waiting"
+                    continue
+                }
+                if (packet == null && (!warm.enabled || refused)) {
                     if (track != null) {
                         uplinkUnderruns = runCatching { track.underrunCount }.getOrDefault(-1)
                         releaseTrack(track)
@@ -382,13 +431,20 @@ internal class RootCallAudioEngine {
                     }
                     headAtLastCheck = 0L
                     samplesSinceCheck = 0L
+                    trackSamples = 0L
                     playing = false
                     prebufferedSamples = 0L
                     uplinkState = "prebuffering"
                 }
                 val activeTrack = track
-                val written = runCatching {
-                    activeTrack.write(frame, 0, frame.size, AudioTrack.WRITE_NON_BLOCKING)
+                // 靜音只補足短緩衝，不讓整段靜音排在第一個字之前。即使播放頭停住也要繼續做路由檢查。
+                val frame = packet?.payload ?: silence
+                val needsFrame = packet != null || !playing ||
+                    warm.needsSilence(trackSamples, activeTrack.playbackHeadPosition.toLong() and 0xffff_ffffL)
+                val written = if (!needsFrame) 0 else runCatching {
+                    writeCallFrame(frame) { offset, size ->
+                        activeTrack.write(frame, offset, size, AudioTrack.WRITE_NON_BLOCKING)
+                    }
                 }.getOrDefault(-1)
                 if (written < 0) {
                     releaseTrack(activeTrack)
@@ -398,11 +454,10 @@ internal class RootCallAudioEngine {
                     failUplink(myGeneration, "uplink_write_failed result=$written")
                     continue
                 }
-                if (written < frame.size) {
-                    uplinkFramesDropped.incrementAndGet()
-                }
+                if (packet != null && written < frame.size) uplinkFramesDropped.incrementAndGet()
                 val samples = (written / 2).toLong()
-                uplinkSamplesWritten.addAndGet(samples)
+                trackSamples += samples
+                if (packet != null) uplinkSamplesWritten.addAndGet(samples)
                 if (!playing) {
                     prebufferedSamples += samples
                     if (prebufferedSamples < prebufferTarget) {
@@ -420,7 +475,7 @@ internal class RootCallAudioEngine {
                     playing = true
                     uplinkState = "playing"
                     headAtLastCheck = 0L
-                    samplesSinceCheck = 0L
+                    samplesSinceCheck = prebufferedSamples
                     nextCheckAt = System.nanoTime() / 1_000_000 + UPLINK_FIRST_CHECK_MS
                     emit(myGeneration, "uplink_started prebufferMs=$UPLINK_PREBUFFER_MS")
                     continue
@@ -444,6 +499,7 @@ internal class RootCallAudioEngine {
                         failUplink(myGeneration, CallAudioRouteGuard.reason("uplink", verdict))
                         continue
                     }
+                    warm.confirmProgress(headNow, headAtLastCheck)?.let { emit(myGeneration, "uplink_warm:$it") }
                     headAtLastCheck = headNow
                     samplesSinceCheck = 0L
                     nextCheckAt = now + UPLINK_CHECK_INTERVAL_MS

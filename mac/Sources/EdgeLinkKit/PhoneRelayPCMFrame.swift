@@ -23,6 +23,9 @@ public enum PhoneRelayPCMFrame {
     public enum Event {
         public static let downlinkStarted = "pcm_downlink_started"
         public static let uplinkReady = "pcm_uplink_ready"
+        public static let agentReset = "pcm_agent_reset"
+        public static let agentStop = "pcm_agent_stop"
+        public static let agentWarm = "pcm_agent_warm"
         public static let audioStopped = "pcm_audio_stopped"
         public static let audioFailed = "pcm_audio_failed"
         public static let uplinkFailed = "pcm_uplink_failed"

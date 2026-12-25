@@ -58,6 +58,10 @@ class EdgeLinkShizukuService : IEdgeLinkShizukuService.Stub() {
         }
     }
 
+    override fun resetCallUplink(epoch: Int) {
+        if (epoch >= 0) callAudioEngine.resetUplink(epoch)
+    }
+
     override fun stopCallAudio(reason: String?) {
         callAudioEngine.stop(reason?.take(64).orEmpty().ifBlank { "unspecified" })
     }

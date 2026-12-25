@@ -21,6 +21,7 @@ interface CallAudioEngine {
     /** Returns null when capture started, otherwise a short failure reason. */
     suspend fun start(callbacks: CallAudioEngineCallbacks): String?
     fun writeUplink(pcm: ByteArray)
+    fun resetUplink(epoch: Int)
     suspend fun stop(reason: String)
 }
 
@@ -48,7 +49,9 @@ class GenericCallAudioSession(
     private val mutex = Mutex()
     private var armedSessionId: String? = null
     private var callActive = false
-    private var runningSessionId: String? = null
+    @Volatile private var runningSessionId: String? = null
+    private var agentEpoch = 0
+    private var lastControl = 0
     private var runningToken: Any? = null
     private var downlinkJob: Job? = null
     private var downlinkQueue: Channel<ByteArray>? = null
@@ -112,6 +115,22 @@ class GenericCallAudioSession(
         }
     }
 
+    // 只接受本次通話中遞增的控制序號，避免延遲抵達的暖機要求重新開啟音軌。
+    suspend fun onAgentControl(body: PhoneRelayMediaBody, mutedForAgent: Boolean) {
+        mutex.withLock {
+            val seq = body.sequence ?: return
+            if (seq <= lastControl || runningSessionId != body.sessionId ||
+                body.kind != "status" || body.direction != PhoneRelayPcm.MAC_TO_ANDROID) return
+            agentEpoch = when (body.event) {
+                PhoneRelayPcm.EVENT_AGENT_RESET -> if (mutedForAgent) seq else return
+                PhoneRelayPcm.EVENT_AGENT_STOP -> 0
+                else -> return
+            }
+            lastControl = seq
+            engine.resetUplink(agentEpoch)
+        }
+    }
+
     /** Uplink frame from the Mac. Never blocks; invalid or stale frames are dropped. */
     fun onUplinkMedia(body: PhoneRelayMediaBody) {
         val session = runningSessionId
@@ -157,6 +176,8 @@ class GenericCallAudioSession(
                 scope.launch { handleEngineEvent(token, sessionId, event) }
             }
         }
+        lastControl = 0
+        agentEpoch = 0
         runningSessionId = sessionId
         runningToken = token
         downlinkQueue = queue
@@ -227,6 +248,13 @@ class GenericCallAudioSession(
             }
             log("callaudio.android.engine_event sessionId=$sessionId event=$event")
             when {
+                event.startsWith("uplink_warm:") -> {
+                    val epoch = event.substringAfter(':').toIntOrNull()
+                    if (agentEpoch > 0 && epoch == agentEpoch) {
+                        send(PhoneRelayPcm.status(sessionId, PhoneRelayPcm.EVENT_AGENT_WARM,
+                            epoch.toString(), clock()))
+                    }
+                }
                 event.startsWith("failed:") -> {
                     // The engine already tore itself down (fail-closed).
                     runningSessionId = null

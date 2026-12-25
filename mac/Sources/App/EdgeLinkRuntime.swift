@@ -170,6 +170,16 @@ final class EdgeLinkRuntime: ObservableObject {
     private var genericCallAudioSession: GenericPhoneCallAudioSession?
     private var genericCallAudioSender: SerialEnvelopeSender?
     private let genericCallAudioQueue = DispatchQueue(label: "EdgeLink.GenericCallAudio")
+    // Local call-agent bridge (AgentCallBridge.swift).
+    private var agentBridge: AgentCallBridge?
+    private var agentBridgeDelegateBox: AgentBridgeDelegateBox?
+    @Published private(set) var callHandoff = AgentCallHandoff()
+    @Published private(set) var agentServiceReady = false
+    @Published private(set) var agentWaiting = false
+    @Published private(set) var callAudioReady = false
+    @Published private(set) var handoffNotice = ""
+    private var agentMuteTimeout: Task<Void, Never>?
+    private var monitorAgentCall = false
     private var phoneRelaySourceSequence = 0
     private var phoneRelaySourceSendFailed = false
     private var phoneCallStatuses: [String: PhoneCallStatusBody] = [:]
@@ -273,6 +283,7 @@ final class EdgeLinkRuntime: ObservableObject {
         presenceClient = PresenceClient(baseURL: workerBaseURL)
         callRelayCloudflareBridge = CallRelayCloudflareBridge(downlinkPlayer: phoneRelayAudioController.downlinkPlayer)
         phoneRelayAudioController.echoCancellationEnabled = phoneRelayEchoCancellationEnabled
+        startAgentBridge()
         notificationPresenter.onCopyVerificationCode = { [weak self] code in
             Task { @MainActor in
                 self?.copyVerificationCode(code, reason: "notification_action")
@@ -1419,7 +1430,7 @@ final class EdgeLinkRuntime: ObservableObject {
     func dialPhone(number rawNumber: String) -> String? {
         let number = rawNumber.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !number.isEmpty else {
-            phoneCallStatus = String(localized: "請填電話號碼")
+            phoneCallStatus = String(localized: "請輸入電話號碼")
             return nil
         }
         rememberDialedPhoneNumber(number)
@@ -1561,11 +1572,11 @@ final class EdgeLinkRuntime: ObservableObject {
     @discardableResult
     func sendPhoneDTMF(sequence rawSequence: String) -> String? {
         guard isPhoneCallActive else {
-            phoneCallStatus = String(localized: "通話中才能送按鍵")
+            phoneCallStatus = String(localized: "僅限通話期間傳送按鍵音")
             return nil
         }
         guard let sequence = LiveDTMF.sanitizeDTMFSequence(rawSequence) else {
-            phoneCallStatus = String(localized: "請輸入客服按鍵")
+            phoneCallStatus = String(localized: "請輸入數字、星號或井字號")
             return nil
         }
         return sendPhoneAction(action: "dtmf", number: sequence, quietOnSuccess: true)
@@ -1900,7 +1911,10 @@ final class EdgeLinkRuntime: ObservableObject {
     // gets fresh xiaomi.trust.status pushes from the same state.
     private func handleConnectionStateChanged(connected: Bool) {
         xiaomiTrustPairing = .unknown
-        guard connected else { return }
+        guard connected else {
+            stopGenericCallAudio(reason: "disconnect")
+            return
+        }
         queryXiaomiTrustPairing(reason: "connected")
     }
 
@@ -3843,7 +3857,7 @@ final class EdgeLinkRuntime: ObservableObject {
     @discardableResult
     private func sendPhoneAction(action: String, number: String? = nil, skipDial: Bool = false, quietOnSuccess: Bool = false) -> String? {
         guard let session = currentSession, isConnected else {
-            phoneCallStatus = String(localized: "電話目前不可用")
+            phoneCallStatus = String(localized: "暫時無法使用通話功能")
             DiagnosticsLog.warn("phone.mac.action_ignored action=\(action) not_connected")
             return nil
         }
@@ -4023,6 +4037,7 @@ final class EdgeLinkRuntime: ObservableObject {
         } catch {
             pendingPhoneActions.removeValue(forKey: body.requestId)
             quietPhoneActionRequestIds.remove(body.requestId)
+            if finishHandoffRequest(body.requestId, success: false) { return }
             if body.action == "dial" || body.action == "answer" {
                 stopPhoneCallRelayAudio(reason: "phone_action_send_failed_\(body.action)")
             }
@@ -4037,7 +4052,7 @@ final class EdgeLinkRuntime: ObservableObject {
             return
         }
 
-        phoneCallStatus = String(localized: "手機通話接到 Mac 中")
+        phoneCallStatus = String(localized: "正在將通話轉至 Mac")
         Task { @MainActor [weak self] in
             guard let self else {
                 return
@@ -4059,10 +4074,10 @@ final class EdgeLinkRuntime: ObservableObject {
             )
             if success {
                 self.isPhoneCallActive = true
-                self.phoneCallStatus = String(localized: "手機通話已接到 Mac")
+                self.phoneCallStatus = String(localized: "通話已轉至 Mac")
             } else {
                 self.stopPhoneCallRelayAudio(reason: "phone_relay_endpoint_unavailable")
-                self.phoneCallStatus = String(localized: "接手機通話失敗")
+                self.phoneCallStatus = String(localized: "無法將通話轉至 Mac")
             }
             await self.sendPhoneRelayEndpoint(body, session: session)
         }
@@ -4082,7 +4097,7 @@ final class EdgeLinkRuntime: ObservableObject {
         } catch {
             stopPhoneCallRelayAudio(reason: "phone_relay_endpoint_send_failed")
             isPhoneCallActive = false
-            phoneCallStatus = String(localized: "接手機通話失敗")
+            phoneCallStatus = String(localized: "無法將通話轉至 Mac")
             DiagnosticsLog.error("phone.mac.relay_endpoint_send_failed requestId=\(body.requestId)", error)
         }
     }
@@ -4156,15 +4171,20 @@ final class EdgeLinkRuntime: ObservableObject {
             guard let secure = currentSession, isConnected else {
                 return
             }
-            stopGenericCallAudio(reason: "replaced")
-            // The Xiaomi audio path prepared at dial time is not used by this
-            // phone: release its engine and RTSP listener.
+            if genericCallAudioSession != nil {
+                stopGenericCallAudio(reason: "replaced")
+            }
             phoneRelayAudioController.stopDownlink(reason: "generic_backend")
             stopPhoneRelaySession(reason: "generic_backend")
             let sender = SerialEnvelopeSender(session: secure, label: "callaudio.mac.uplink")
             let encoder = JSONEncoder()
-            let factory = DefaultPhoneCallAudioRouteFactory(echoCancellation: phoneRelayEchoCancellationEnabled)
-            let session = GenericPhoneCallAudioSession(sessionId: body.sessionId, factory: factory) { media in
+            // A service that is merely running must never hear a personal call.
+            // For an MCP-originated call, wait for the phone's mute acknowledgement
+            // without briefly opening the Mac mic.
+            let factory = callHandoff.turn == nil ? personalAudioRoute() : nil
+            let session = GenericPhoneCallAudioSession(
+                sessionId: body.sessionId, factory: factory, discardPending: { sender.discardPending() }
+            ) { media in
                 guard let data = try? encoder.encode(Envelope(t: EnvelopeType.phoneRelayMedia, b: media)) else {
                     return
                 }
@@ -4172,23 +4192,40 @@ final class EdgeLinkRuntime: ObservableObject {
             }
             genericCallAudioSession = session
             genericCallAudioSender = sender
-            DiagnosticsLog.info(
-                "callaudio.mac.session_created sessionId=\(body.sessionId) backend=aosp_telephony " +
-                    "aec=\(phoneRelayEchoCancellationEnabled) testHooks=\(EdgeLinkInstance.callAudioTestHooksEnabled)"
-            )
+            DiagnosticsLog.info("callaudio.mac.session_created sessionId=\(body.sessionId) backend=aosp_telephony")
         }
-        guard let session = genericCallAudioSession else {
-            return
-        }
-        genericCallAudioQueue.async {
-            session.handle(body)
+        guard let session = genericCallAudioSession else { return }
+        genericCallAudioQueue.async { session.handle(body) }
+        guard body.kind == "status", body.direction == PhoneRelayPCMFrame.androidToMac else { return }
+        switch body.event {
+        case PhoneRelayPCMFrame.Event.uplinkReady:
+            callAudioReady = true
+            if callHandoff.phase == .waitingForAudio { muteForHandoff() }
+        case PhoneRelayPCMFrame.Event.uplinkFailed:
+            if callHandoff.turn != nil { takeBackCall() }
+            callAudioReady = false
+            handoffNotice = String(localized: "通話音訊異常。請使用手機通話。")
+        case PhoneRelayPCMFrame.Event.audioStopped, PhoneRelayPCMFrame.Event.audioFailed:
+            stopGenericCallAudio(reason: "phone_audio_stopped")
+        default:
+            break
         }
     }
 
     private func stopGenericCallAudio(reason: String) {
-        guard let session = genericCallAudioSession else {
-            return
+        agentMuteTimeout?.cancel()
+        if callHandoff.turn != nil {
+            agentBridge?.setAudioTurn(nil)
+            agentBridge?.sendControl(["event": "audio", "state": "stopped"])
+            if isConnected, callHandoff.phase != .waitingForAudio {
+                _ = sendPhoneAction(action: "unmute", quietOnSuccess: true)
+            }
         }
+        callHandoff = AgentCallHandoff()
+        callAudioReady = false
+        handoffNotice = ""
+        monitorAgentCall = false
+        guard let session = genericCallAudioSession else { return }
         genericCallAudioSession = nil
         let sender = genericCallAudioSender
         genericCallAudioSender = nil
@@ -4470,6 +4507,7 @@ final class EdgeLinkRuntime: ObservableObject {
         currentSession = nil
         screenSession.clearSender()
         stopPhoneRelayProbe(reason: "start_connection")
+        stopGenericCallAudio(reason: "start_connection")
         androidMicRelayArmed = false
         isPhoneCallActive = false
         if reason == "manual" {
@@ -6073,11 +6111,12 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func handlePhoneCallStatus(_ status: PhoneCallStatusBody) {
+        forwardCallStatusToAgent(status)
         if status.callId == "all" {
             incomingCallPresenter.endAll(reason: .remoteEnded)
             phoneCallStatuses.removeAll()
             incomingPhoneCallLabel = ""
-            if isPhoneCallActive {
+            if isPhoneCallActive || callHandoff.turn != nil || genericCallAudioSession != nil {
                 stopPhoneCallRelayAudio(reason: "phone_call_status_all_ended")
             }
             isPhoneCallActive = false
@@ -6109,7 +6148,7 @@ final class EdgeLinkRuntime: ObservableObject {
                 incomingPhoneCallLabel = ""
             }
             if phoneCallStatuses.isEmpty {
-                if isPhoneCallActive {
+                if isPhoneCallActive || callHandoff.turn != nil || genericCallAudioSession != nil {
                     stopPhoneCallRelayAudio(reason: "phone_call_status_\(status.state)")
                 }
                 isPhoneCallActive = false
@@ -6149,8 +6188,15 @@ final class EdgeLinkRuntime: ObservableObject {
     }
 
     private func handlePhoneActionResult(_ result: PhoneActionResultBody) {
+        agentBridge?.sendControl([
+            "event": "action_result",
+            "action": result.action,
+            "ok": result.success,
+            "error": result.error ?? NSNull()
+        ])
         let pendingAction = pendingPhoneActions.removeValue(forKey: result.requestId)
         let quietOnSuccess = quietPhoneActionRequestIds.remove(result.requestId) != nil
+        if finishHandoffRequest(result.requestId, success: result.success) { return }
         if result.requestId == phoneRelayDebugDialRequestID && !result.success {
             phoneRelayDebugDialError = result.error ?? "unknown"
         }
@@ -6274,7 +6320,7 @@ final class EdgeLinkRuntime: ObservableObject {
         case "hangup":
             return String(localized: "掛斷中")
         case "dtmf":
-            return String(localized: "按鍵中")
+            return String(localized: "正在傳送按鍵音")
         default:
             return String(localized: "電話操作中")
         }
@@ -6289,7 +6335,7 @@ final class EdgeLinkRuntime: ObservableObject {
         case "hangup":
             return String(localized: "掛斷失敗")
         case "dtmf":
-            return String(localized: "按鍵失敗")
+            return String(localized: "按鍵音傳送失敗")
         default:
             return String(localized: "電話操作失敗")
         }
@@ -6298,15 +6344,15 @@ final class EdgeLinkRuntime: ObservableObject {
     private static func localizedPhoneActionSent(_ action: String) -> String {
         switch action {
         case "dial":
-            return String(localized: "撥號已送出")
+            return String(localized: "已送出撥號要求")
         case "answer":
-            return String(localized: "接聽已送出")
+            return String(localized: "已送出接聽要求")
         case "hangup":
-            return String(localized: "掛斷已送出")
+            return String(localized: "已送出掛斷要求")
         case "dtmf":
-            return String(localized: "按鍵已送出")
+            return String(localized: "已傳送按鍵音")
         default:
-            return String(localized: "電話操作已送出")
+            return String(localized: "已送出通話操作要求")
         }
     }
 
@@ -6319,7 +6365,7 @@ final class EdgeLinkRuntime: ObservableObject {
         case "hangup":
             return String(localized: "掛斷失敗：\(error)")
         case "dtmf":
-            return String(localized: "按鍵失敗：\(error)")
+            return String(localized: "按鍵音傳送失敗：\(error)")
         default:
             return String(localized: "電話操作失敗：\(error)")
         }
@@ -6561,17 +6607,21 @@ final class RelayClockSyncBox: @unchecked Sendable {
 /// thread. Bounded: when the session stalls, the oldest queued envelopes are
 /// dropped (real-time audio is useless late).
 final class SerialEnvelopeSender: @unchecked Sendable {
-    private let continuation: AsyncStream<Data>.Continuation
+    private typealias Packet = (revision: UInt64, data: Data)
+    private let continuation: AsyncStream<Packet>.Continuation
+    private let lock = NSLock()
+    private var revision: UInt64 = 0
 
     init(session: SecureSessionHost, label: String, bufferLimit: Int = 32) {
-        var captured: AsyncStream<Data>.Continuation?
-        let stream = AsyncStream<Data>(bufferingPolicy: .bufferingNewest(bufferLimit)) { captured = $0 }
+        var captured: AsyncStream<Packet>.Continuation?
+        let stream = AsyncStream<Packet>(bufferingPolicy: .bufferingNewest(bufferLimit)) { captured = $0 }
         continuation = captured!
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak self] in
             var failures = 0
-            for await data in stream {
+            for await packet in stream {
+                guard let self, packet.revision == self.lock.withLock({ self.revision }) else { continue }
                 do {
-                    try await session.sendPlaintext(data)
+                    try await session.sendPlaintext(packet.data)
                 } catch {
                     failures += 1
                     if failures == 1 || failures % 100 == 0 {
@@ -6583,10 +6633,276 @@ final class SerialEnvelopeSender: @unchecked Sendable {
     }
 
     func send(_ data: Data) {
-        continuation.yield(data)
+        continuation.yield((lock.withLock { revision }, data))
+    }
+
+    func discardPending() {
+        lock.withLock { revision &+= 1 }
     }
 
     func finish() {
+        discardPending()
         continuation.finish()
+    }
+}
+
+
+// MARK: - Call agent bridge
+
+/// Forwards AgentCallBridge callbacks (main queue) to the main-actor runtime.
+final class AgentBridgeDelegateBox: AgentCallBridgeDelegate {
+    weak var runtime: EdgeLinkRuntime?
+
+    init(runtime: EdgeLinkRuntime) {
+        self.runtime = runtime
+    }
+
+    func agentBridge(_ bridge: AgentCallBridge, didReceive control: [String: Any]) {
+        MainActor.assumeIsolated {
+            runtime?.handleAgentControl(control)
+        }
+    }
+
+    func agentBridgeClientChanged(_ bridge: AgentCallBridge, connected: Bool) {
+        MainActor.assumeIsolated {
+            runtime?.handleAgentClientChanged(connected: connected)
+        }
+    }
+}
+
+extension EdgeLinkRuntime {
+    static let agentCallMonitorSpeakerDefaultsKey = "agentCallMonitorSpeaker"
+
+    private func personalAudioRoute() -> DefaultPhoneCallAudioRouteFactory {
+        DefaultPhoneCallAudioRouteFactory(echoCancellation: phoneRelayEchoCancellationEnabled)
+    }
+
+    /// Only the local UI can grant the agent an existing personal call.
+    func handCallToAgent() {
+        guard callAudioReady, isPhoneCallActive, isConnected, agentServiceReady,
+              agentBridge?.hasClient == true, genericCallAudioSession != nil,
+              callHandoff.request(.handoff) != nil else { return }
+        monitorAgentCall = true
+        handoffNotice = ""
+        muteForHandoff()
+    }
+
+    private func muteForHandoff() {
+        guard let session = genericCallAudioSession else { return }
+        genericCallAudioQueue.async { session.replaceRoute(with: nil) }
+        guard let id = sendPhoneAction(action: "mute", quietOnSuccess: true) else {
+            takeBackCall()
+            return
+        }
+        callHandoff.awaitMute(id)
+        watchHandoffRequest(id)
+    }
+
+    /// Revoke the turn before any asynchronous work. In particular, an old
+    /// timer or an almost-finished synthesis must not affect a personal call.
+    func takeBackCall() {
+        guard callHandoff.turn != nil else { return }
+        agentMuteTimeout?.cancel()
+        agentBridge?.setAudioTurn(nil)
+        let restoreMic = callHandoff.phase != .waitingForAudio
+        let id = restoreMic && isConnected ? sendPhoneAction(action: "unmute", quietOnSuccess: true) : nil
+        callHandoff.takeBack(unmuteRequest: id)
+        if let id { watchHandoffRequest(id) }
+        agentBridge?.sendControl(["event": "handoff", "owner": "person"])
+        if let session = genericCallAudioSession {
+            replaceCallRoute(session, factory: personalAudioRoute(), turn: nil)
+        }
+    }
+
+    private func replaceCallRoute(
+        _ session: GenericPhoneCallAudioSession, factory: PhoneCallAudioRouteFactory, turn: String?
+    ) {
+        genericCallAudioQueue.async { [weak self] in
+            let ok = session.replaceRoute(with: factory)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.genericCallAudioSession === session,
+                      self.callHandoff.turn == turn else { return }
+                if !ok {
+                    if turn != nil { self.takeBackCall() }
+                    self.handoffNotice = String(localized: "無法啟用 Mac 通話音訊。請使用手機通話。")
+                } else if let turn, self.callHandoff.isAgent {
+                    self.agentBridge?.sendControl([
+                        "event": "handoff", "owner": "agent", "turn": turn,
+                        "session": session.sessionId, "mode": self.callHandoff.mode.rawValue
+                    ])
+                }
+            }
+        }
+    }
+
+    private func watchHandoffRequest(_ id: String) {
+        agentMuteTimeout?.cancel()
+        agentMuteTimeout = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { return }
+            _ = self?.finishHandoffRequest(id, success: false)
+        }
+    }
+
+    private func finishHandoffRequest(_ id: String, success: Bool) -> Bool {
+        if callHandoff.phase == .unmuting(id) {
+            agentMuteTimeout?.cancel()
+            callHandoff.takeBack(unmuteRequest: nil)
+            if !success {
+                handoffNotice = String(localized: "無法確認手機麥克風狀態。請使用 Mac 麥克風。")
+            }
+            return true
+        }
+        guard callHandoff.phase == .muting(id) else { return false }
+        agentMuteTimeout?.cancel()
+        guard success, let session = genericCallAudioSession, let bridge = agentBridge,
+              bridge.hasClient, agentServiceReady, let turn = callHandoff.turn,
+              callHandoff.confirmMute(id) else {
+            takeBackCall()
+            handoffNotice = String(localized: "無法確認手機是否已靜音。已恢復本人通話。")
+            return true
+        }
+        bridge.setAudioTurn(turn)
+        let route = AgentPhoneCallAudioRouteFactory(
+            bridge: bridge, turn: turn,
+            makeMonitorSink: monitorAgentCall ? { SpeakerPhoneCallDownlinkSink(sharedEngine: nil) } : nil,
+            onDrained: { [weak bridge] in bridge?.sendControl(["event": "uplink_drained", "turn": turn]) }
+        )
+        replaceCallRoute(session, factory: route, turn: turn)
+        return true
+    }
+
+    fileprivate func startAgentBridge() {
+        let bridge = AgentCallBridge(socketPath: AgentCallBridge.defaultSocketPath())
+        let box = AgentBridgeDelegateBox(runtime: self)
+        bridge.delegate = box
+        do {
+            try bridge.start()
+            agentBridge = bridge
+            agentBridgeDelegateBox = box
+        } catch {
+            DiagnosticsLog.error("agent.mac.bridge_start_failed", error)
+        }
+    }
+
+    fileprivate func handleAgentClientChanged(connected: Bool) {
+        // A replacement process has no claim to the previous process's call.
+        agentServiceReady = false
+        agentWaiting = false
+        if callHandoff.turn != nil {
+            takeBackCall()
+            handoffNotice = String(localized: "代理連線中斷。已恢復本人通話。")
+        }
+        if connected {
+            agentBridge?.sendControl(agentStatusObject(event: "hello"))
+        }
+    }
+
+    fileprivate func agentStatusObject(event: String) -> [String: Any] {
+        [
+            "event": event,
+            "connected": isConnected,
+            "callActive": isPhoneCallActive,
+            "peerBackend": peerCallAudioBackend ?? "unknown",
+            "handoffVersion": 1,
+            "agentRegistered": agentServiceReady,
+            "agentWaiting": agentWaiting,
+            "agentAudio": callHandoff.isAgent,
+            "callMode": callHandoff.mode.rawValue,
+            "queuedUplinkMs": agentBridge?.queuedUplinkMs ?? 0,
+            "dialAllowlistCount": AgentDialAllowlist.current().count
+        ]
+    }
+
+    fileprivate func forwardCallStatusToAgent(_ status: PhoneCallStatusBody) {
+        guard let bridge = agentBridge, bridge.hasClient else { return }
+        // No phone number: a fingerprint is enough to tell calls apart.
+        bridge.sendControl([
+            "event": "call_status",
+            "callId": status.callId,
+            "state": status.state,
+            "direction": status.direction ?? "unknown",
+            "handleFp": status.handle.map { Self.fingerprint($0) } ?? NSNull(),
+            "reason": status.reason
+        ])
+    }
+
+    fileprivate func handleAgentControl(_ control: [String: Any]) {
+        guard let bridge = agentBridge else { return }
+        let op = control["op"] as? String ?? ""
+        let id = control["id"] ?? NSNull()
+        func reply(_ ok: Bool, _ extra: [String: Any] = [:]) {
+            var object: [String: Any] = ["event": "reply", "id": id, "op": op, "ok": ok]
+            extra.forEach { object[$0.key] = $0.value }
+            bridge.sendControl(object)
+        }
+        switch op {
+        case "status":
+            var object = agentStatusObject(event: "reply")
+            object["id"] = id
+            object["op"] = op
+            object["ok"] = true
+            bridge.sendControl(object)
+        case "register":
+            agentServiceReady = control["handoffVersion"] as? Int == 1
+            reply(agentServiceReady)
+        case "waiting":
+            agentWaiting = agentServiceReady && control["ready"] as? Bool == true
+            reply(true)
+        case "dial", "answer":
+            guard agentServiceReady, isConnected, peerUsesGenericCallAudio else {
+                reply(false, ["error": "bridge_or_phone_not_ready"])
+                return
+            }
+            guard !isPhoneCallActive, genericCallAudioSession == nil,
+                  activePhoneRelaySessionId == nil, callHandoff.phase == .person else {
+                reply(false, ["error": "call_in_progress"])
+                return
+            }
+            let number = control["number"] as? String ?? ""
+            if op == "dial" && !AgentDialAllowlist.allows(number, list: AgentDialAllowlist.current()) {
+                reply(false, ["error": "number_not_allowlisted"])
+                return
+            }
+            guard op == "dial" || phoneCallStatuses.values.contains(where: { $0.state == "ringing" }) else {
+                reply(false, ["error": "no_ringing_call"])
+                return
+            }
+            let request = op == "dial" ? dialPhone(number: number) : answerPhoneCall()
+            guard request != nil, let turn = callHandoff.request(.direct) else {
+                reply(false, ["error": "phone_action_failed"])
+                return
+            }
+            monitorAgentCall = UserDefaults.standard.bool(forKey: Self.agentCallMonitorSpeakerDefaultsKey)
+            reply(true, ["turn": turn, "mode": callHandoff.mode.rawValue])
+        case "hangup", "dtmf", "clear_uplink", "yield":
+            guard callHandoff.owns(control["turn"] as? String) else {
+                reply(false, ["error": "not_agent_turn"])
+                return
+            }
+            switch op {
+            case "hangup":
+                reply(hangUpPhoneCall() != nil)
+            case "dtmf":
+                let digits = control["digits"] as? String ?? ""
+                reply(callHandoff.isAgent && sendPhoneDTMF(sequence: digits) != nil)
+            case "yield":
+                takeBackCall()
+                reply(true)
+            default:
+                guard let session = genericCallAudioSession, let turn = callHandoff.turn else {
+                    reply(false, ["error": "audio_not_ready"])
+                    return
+                }
+                let dropped = bridge.clearUplink()
+                genericCallAudioQueue.async {
+                    let cleared = session.interruptAgent(turn: turn)
+                    DispatchQueue.main.async {
+                        reply(cleared, ["droppedMs": dropped / 32])
+                    }
+                }
+            }
+        default:
+            reply(false, ["error": "unknown_op"])
+        }
     }
 }

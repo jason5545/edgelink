@@ -18,12 +18,13 @@ import kotlin.concurrent.thread
  * helper's stdin/stdout: `u8 type || u16be length || payload`.
  *
  * helper → service: PCM (downlink frame) or EVENT (utf-8).
- * service → helper: PCM (uplink frame) or STOP (utf-8 reason).
+ * service → helper: PCM (uplink frame), RESET (ASCII epoch) or STOP (utf-8 reason).
  */
 internal object CallAudioPipeProtocol {
     const val TYPE_PCM = 1
     const val TYPE_EVENT = 2
     const val TYPE_STOP = 3
+    const val TYPE_RESET = 4
     const val MAX_PAYLOAD = 8_192
 
     data class Frame(val type: Int, val payload: ByteArray)
@@ -52,6 +53,31 @@ internal object CallAudioPipeProtocol {
         input.readFully(payload)
         return Frame(type, payload)
     }
+}
+
+// 同一個有界佇列負責語音和清除指令。佇列滿時可以捨棄舊音框，不能捨棄清除指令。
+internal class CallUplinkQueue(private val capacity: Int) {
+    private val frames = ArrayBlockingQueue<CallAudioPipeProtocol.Frame>(capacity + 1)
+
+    @Synchronized
+    fun offer(pcm: ByteArray): Boolean {
+        val frame = CallAudioPipeProtocol.Frame(CallAudioPipeProtocol.TYPE_PCM, pcm)
+        if (frames.offer(frame)) return true
+        val oldest = frames.firstOrNull { it.type == CallAudioPipeProtocol.TYPE_PCM }
+        if (oldest != null) frames.remove(oldest)
+        frames.offer(frame)
+        return false
+    }
+
+    @Synchronized
+    fun reset(epoch: Int) {
+        require(epoch >= 0)
+        frames.clear()
+        frames.add(CallAudioPipeProtocol.Frame(CallAudioPipeProtocol.TYPE_RESET, epoch.toString().encodeToByteArray()))
+    }
+
+    fun poll(timeoutMs: Long): CallAudioPipeProtocol.Frame? =
+        frames.poll(timeoutMs, TimeUnit.MILLISECONDS)
 }
 
 /**
@@ -95,6 +121,9 @@ class CallAudioHelperMain {
                     val frame = CallAudioPipeProtocol.read(input) ?: break
                     when (frame.type) {
                         CallAudioPipeProtocol.TYPE_PCM -> engine.writeUplink(frame.payload)
+                        CallAudioPipeProtocol.TYPE_RESET -> {
+                            frame.payload.decodeToString().toIntOrNull()?.takeIf { it >= 0 }?.let(engine::resetUplink)
+                        }
                         CallAudioPipeProtocol.TYPE_STOP -> {
                             engine.stop(frame.payload.decodeToString().take(64).ifBlank { "stop" })
                             break
@@ -136,7 +165,7 @@ internal class CallAudioHelperProcess {
     private var process: Process? = null
     private var listener: ICallAudioListener? = null
     private var deathRecipient: IBinder.DeathRecipient? = null
-    private var uplinkQueue: ArrayBlockingQueue<ByteArray>? = null
+    private var uplinkQueue: CallUplinkQueue? = null
     private var stdin: DataOutputStream? = null
 
     @Volatile
@@ -157,7 +186,7 @@ internal class CallAudioHelperProcess {
         drainStderr(helper.errorStream)
 
         val startResult = ArrayBlockingQueue<String>(1)
-        val queue = ArrayBlockingQueue<ByteArray>(UPLINK_QUEUE_FRAMES)
+        val queue = CallUplinkQueue(UPLINK_QUEUE_FRAMES)
         val recipient = IBinder.DeathRecipient { stop("client_died") }
         synchronized(lock) {
             process = helper
@@ -191,10 +220,11 @@ internal class CallAudioHelperProcess {
             return
         }
         val queue = synchronized(lock) { uplinkQueue } ?: return
-        if (!queue.offer(pcm)) {
-            queue.poll()
-            queue.offer(pcm)
-        }
+        queue.offer(pcm)
+    }
+
+    fun resetUplink(epoch: Int) {
+        synchronized(lock) { uplinkQueue }?.reset(epoch)
     }
 
     fun stop(reason: String) {
@@ -273,11 +303,11 @@ internal class CallAudioHelperProcess {
         }
     }
 
-    private fun feedHelper(helper: Process, output: DataOutputStream, queue: ArrayBlockingQueue<ByteArray>) {
+    private fun feedHelper(helper: Process, output: DataOutputStream, queue: CallUplinkQueue) {
         try {
             while (synchronized(lock) { process === helper }) {
-                val frame = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
-                CallAudioPipeProtocol.write(output, CallAudioPipeProtocol.TYPE_PCM, frame)
+                val frame = queue.poll(500) ?: continue
+                CallAudioPipeProtocol.write(output, frame.type, frame.payload)
             }
         } catch (_: Throwable) {
             // stop() closes the pipe; nothing else to do.
