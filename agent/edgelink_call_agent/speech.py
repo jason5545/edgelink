@@ -12,16 +12,22 @@ Nothing here writes audio or text to disk.
 
 from __future__ import annotations
 
+import asyncio
 import concurrent.futures
+import gc
+import logging
 import os
 import re
-import unicodedata
 import threading
+import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
 from scipy.signal import resample_poly
+
+log = logging.getLogger("edgelink.call_agent")
 
 ASR_MODEL = "mlx-community/Qwen3-ASR-1.7B-8bit"
 TTS_MODEL = "mlx-community/Breeze-TTS-2-mlx"
@@ -176,15 +182,58 @@ def resample_24k_to_16k(audio: np.ndarray) -> np.ndarray:
 
 
 class Speech:
-    def __init__(self, voice: VoiceReference) -> None:
+    def __init__(self, voice: VoiceReference | None = None) -> None:
         self._voice = voice
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="mlx")
         self._asr = None
         self._tts = None
         self._to_traditional = None
+        self._prepared: asyncio.Future[bool] | None = None
 
-    def load(self) -> None:
-        self._pool.submit(self._load).result()
+    @property
+    def model_state(self) -> str:
+        if self._prepared is None:
+            return "cold"
+        if not self._prepared.done():
+            return "loading"
+        return "ready" if self._prepared.result() else "cold"
+
+    async def prepare(self) -> bool:
+        # 同時待命只暖機一次。單一 MCP 請求取消時，其他請求仍可等同一份結果。
+        if self.model_state == "cold":
+            self._prepared = asyncio.get_running_loop().run_in_executor(self._pool, self._warm)
+        return await asyncio.shield(self._prepared)
+
+    def release(self) -> None:
+        # 先撤銷就緒狀態。卸載、推論和下一次暖機在同一條執行緒依序執行。
+        if self.model_state != "cold":
+            self._pool.submit(self._unload)
+        self._prepared = None
+
+    def _warm(self) -> bool:
+        started = time.monotonic()
+        log.info("loading models")
+        try:
+            self._load()
+        except Exception as exc:
+            log.error("speech model load failed: %s", type(exc).__name__)
+        else:
+            log.info("models ready in %.1fs", time.monotonic() - started)
+            return True
+        # 離開例外範圍後才清理，避免 traceback 仍持有載入到一半的權重。
+        self._unload()
+        return False
+
+    def _unload(self) -> None:
+        self._asr = self._tts = self._to_traditional = None
+        gc.collect()
+        try:
+            import mlx.core as mx
+            mx.clear_cache()
+            log.info("models unloaded active_mib=%.1f cache_mib=%.1f",
+                     mx.get_active_memory() / 2**20, mx.get_cache_memory() / 2**20)
+        except Exception as exc:
+            log.warning("speech cache cleanup failed: %s", type(exc).__name__)
 
     def _load(self) -> None:
         from huggingface_hub import snapshot_download
@@ -192,6 +241,8 @@ class Speech:
         from mlx_audio.tts.utils import load_model as load_tts
         from opencc import OpenCC
 
+        if self._voice is None:
+            self._voice = VoiceReference.load_default()
         self._asr = load_stt(ASR_MODEL)
         self._tts = load_tts(snapshot_download(TTS_MODEL, revision=TTS_REVISION))
         self._to_traditional = OpenCC("s2tw")
@@ -201,8 +252,6 @@ class Speech:
             pass
 
     async def transcribe(self, pcm16: np.ndarray, hotwords: list[str] | None = None) -> str:
-        import asyncio
-
         audio = pcm16.astype(np.float32) / 32768.0
         return await asyncio.get_running_loop().run_in_executor(
             self._pool, self._transcribe_sync, audio, hotwords
@@ -228,8 +277,6 @@ class Speech:
         cancel: threading.Event,
     ) -> SpeakResult:
         """只在本次發話的每一句都通過回驗後，才交給通話服務。"""
-        import asyncio
-
         return await asyncio.get_running_loop().run_in_executor(
             self._pool, self._speak_sync, text, on_pcm, cancel
         )

@@ -628,7 +628,7 @@ private struct CallHandoffPanel: View {
                     Label("切換至代理通話", systemImage: "waveform").frame(maxWidth: .infinity)
                 }
                 .controlSize(.large)
-                .disabled(!runtime.agentServiceReady || !runtime.callAudioReady || runtime.callHandoff.phase != .person)
+                .disabled(!runtime.canHandCallToAgent)
                 .help("由代理接續通話。本人麥克風將靜音，Mac 仍會播放對方的語音。")
                 if runtime.callHandoff.phase == .person && runtime.agentServiceReady && !runtime.agentWaiting {
                     Text("請先在 T3 指示代理待命。")

@@ -98,6 +98,11 @@ struct AgentCallHandoff: Equatable {
     private(set) var turn: String?
     var isAgent: Bool { phase == .agent }
 
+    // 代理常駐時只註冊橋接，語音模型暖機完成並開始待命後才能接手。
+    func canHandOff(registered: Bool, waiting: Bool) -> Bool {
+        phase == .person && registered && waiting
+    }
+
     @discardableResult
     mutating func request(_ requestedMode: Mode) -> String? {
         guard phase == .person, requestedMode != .person else { return nil }

@@ -6677,11 +6677,15 @@ extension EdgeLinkRuntime {
         DefaultPhoneCallAudioRouteFactory(echoCancellation: phoneRelayEchoCancellationEnabled)
     }
 
+    var canHandCallToAgent: Bool {
+        callHandoff.canHandOff(registered: agentServiceReady, waiting: agentWaiting)
+            && callAudioReady && isPhoneCallActive && isConnected
+            && agentBridge?.hasClient == true && genericCallAudioSession != nil
+    }
+
     /// Only the local UI can grant the agent an existing personal call.
     func handCallToAgent() {
-        guard callAudioReady, isPhoneCallActive, isConnected, agentServiceReady,
-              agentBridge?.hasClient == true, genericCallAudioSession != nil,
-              callHandoff.request(.handoff) != nil else { return }
+        guard canHandCallToAgent, callHandoff.request(.handoff) != nil else { return }
         monitorAgentCall = true
         handoffNotice = ""
         muteForHandoff()

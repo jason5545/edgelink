@@ -137,6 +137,20 @@ final class AgentCallBridgeSocketTests: XCTestCase {
 }
 
 final class AgentCallHandoffTests: XCTestCase {
+    func testPersonalHandoffRequiresRegisteredAgentWaitingAfterWarmup() {
+        var state = AgentCallHandoff()
+        XCTAssertFalse(state.canHandOff(registered: false, waiting: true))
+        XCTAssertFalse(state.canHandOff(registered: true, waiting: false))
+        XCTAssertTrue(state.canHandOff(registered: true, waiting: true))
+        state.request(.handoff)
+        XCTAssertFalse(state.canHandOff(registered: true, waiting: true))
+        state.takeBack(unmuteRequest: "restore")
+        XCTAssertFalse(state.canHandOff(registered: true, waiting: true))
+        state.takeBack(unmuteRequest: nil)
+        XCTAssertFalse(state.canHandOff(registered: true, waiting: false))
+        XCTAssertNotNil(state.request(.direct))
+    }
+
     func testSwitchRequiresExplicitRequestAndMatchingMuteAck() throws {
         var state = AgentCallHandoff()
         XCTAssertEqual(state.phase, .person)

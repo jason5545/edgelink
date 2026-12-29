@@ -22,7 +22,7 @@ from typing import Any
 import numpy as np
 
 from .bridge import BridgeClient
-from .speech import Speech, SpeechVerificationError, VoiceReference, agent_dir
+from .speech import Speech, SpeechVerificationError, agent_dir
 from .vad import Segmenter
 
 log = logging.getLogger("edgelink.call_agent")
@@ -32,8 +32,15 @@ UPLINK_LEAD_IN = bytes(16_000 * 2 * 500 // 1000)  # 500 ms of silence
 
 
 class CallAgent:
-    def __init__(self, speech: Speech, max_call_seconds: float = 55.0) -> None:
+    def __init__(self, speech: Speech, max_call_seconds: float = 55.0, *,
+                 model_idle_seconds: float = 60.0) -> None:
         self.speech = speech
+        # 只有 MLX 語音後端持有需主動卸載的模型。
+        self._models = speech if isinstance(speech, Speech) else None
+        self._model_idle_seconds = model_idle_seconds
+        self._model_timer: asyncio.TimerHandle | None = None
+        self._starting = False
+        self._pending_waits = 0
         self.max_call_seconds = max_call_seconds
         self._cap_task: asyncio.Task | None = None
         self.bridge = BridgeClient(self._on_event, self._on_downlink)
@@ -64,6 +71,19 @@ class CallAgent:
         self._speak_lock = asyncio.Lock()
         self._cancel_speech = threading.Event()
         self.hotwords: list[str] = []
+
+    def _update_model_timer(self) -> None:
+        if self._models is None:
+            return
+        if self.turn or self._starting or self._pending_waits:
+            if self._model_timer is not None:
+                self._model_timer.cancel()
+                self._model_timer = None
+        elif self._model_timer is None and self._models.model_state != "cold":
+            # 重複的結束或斷線事件不能延長保留時間。
+            self._model_timer = asyncio.get_running_loop().call_later(
+                self._model_idle_seconds, self._models.release
+            )
 
     # ---- bridge callbacks -------------------------------------------------
 
@@ -142,6 +162,7 @@ class CallAgent:
                         self.call_started_at = time.monotonic()
                         self._ended_at = None
                     self.turn = event["turn"]
+                    self._update_model_timer()
                 # Legacy bridge events omit mode. A turn reserved by dial/answer
                 # is direct. A fresh grant on an existing call is a handoff.
                 self.call_mode = event.get("mode", "direct" if self.call_mode == "direct" else "handoff")
@@ -190,6 +211,7 @@ class CallAgent:
         # No partial audio, old listeners, speech callbacks or time caps carry
         # across a handoff. The transcript retains completed agent turns only.
         self.turn = None
+        self._update_model_timer()
         self.call_mode = "person"
         self._turn_revision += 1
         self._heard_revision += 1
@@ -215,6 +237,7 @@ class CallAgent:
         self._session = None
         self.transcript.clear()
         self.turn = turn
+        self._update_model_timer()
         self.call_mode = "direct"
         self.call_state = "dialing"
         self.end_reason = None
@@ -269,6 +292,7 @@ class CallAgent:
 
     def snapshot(self) -> dict[str, Any]:
         return {
+            "speech_models": self._models.model_state if self._models else "ready",
             "call_state": self.call_state,
             "call_mode": self.call_mode,
             "speaker": "agent" if self._agent_ready.is_set() else ("pending" if self.turn else "person"),
@@ -292,20 +316,31 @@ class CallAgent:
         return result
 
     async def _start(self, op: str, **args: str) -> dict[str, Any]:
-        if self.turn:
+        if self.turn or self._starting:
             return {"ok": False, "error": "call_in_progress"}
-        revision = self._turn_revision
-        reply = await self.bridge.request(op, **args)
-        if not reply.get("ok") or not reply.get("turn"):
-            return {"ok": False, "error": reply.get("error") or "handoff_not_supported"}
-        # The socket reader can deliver an immediate failure or handoff in
-        # the same read as the reply. Never resurrect a revoked turn.
-        if self._turn_revision != revision:
-            return {"ok": self.turn == reply["turn"], **self.snapshot()}
-        self._new_call(reply["turn"])
-        if op == "answer":
-            self.call_state = "connecting"
-        return {"ok": True, **self.snapshot()}
+        self._starting = True
+        self._update_model_timer()
+        try:
+            revision = self._turn_revision
+            if self._models:
+                if not await self._models.prepare():
+                    return {"ok": False, "error": "speech_unavailable"}
+                if revision != self._turn_revision:
+                    return {"ok": False, "error": "call_changed"}
+            reply = await self.bridge.request(op, **args)
+            if not reply.get("ok") or not reply.get("turn"):
+                return {"ok": False, "error": reply.get("error") or "handoff_not_supported"}
+            # The socket reader can deliver an immediate failure or handoff in
+            # the same read as the reply. Never resurrect a revoked turn.
+            if self._turn_revision != revision:
+                return {"ok": self.turn == reply["turn"], **self.snapshot()}
+            self._new_call(reply["turn"])
+            if op == "answer":
+                self.call_state = "connecting"
+            return {"ok": True, **self.snapshot()}
+        finally:
+            self._starting = False
+            self._update_model_timer()
 
     async def dial(self, number: str) -> dict[str, Any]:
         return await self._start("dial", number=number)
@@ -314,11 +349,25 @@ class CallAgent:
         return await self._start("answer")
 
     async def wait_for_handoff(self, timeout_s: float) -> dict[str, Any]:
+        self._pending_waits += 1
+        self._update_model_timer()
+        try:
+            async with asyncio.timeout(max(0.1, min(timeout_s, 60.0))):
+                if self._models and not await self._models.prepare():
+                    return {"ready": False, "error": "speech_unavailable", **self.snapshot()}
+                return await self._wait_prepared()
+        except TimeoutError:
+            return {"ready": self._agent_ready.is_set(), **self.snapshot()}
+        finally:
+            self._pending_waits -= 1
+            self._update_model_timer()
+
+    async def _wait_prepared(self) -> dict[str, Any]:
         self._waiters += 1
         try:
             if self._waiters == 1 and self.bridge.connected.is_set():
                 await self.bridge.request("waiting", ready=True)
-            await asyncio.wait_for(self._agent_ready.wait(), max(0.1, min(timeout_s, 60.0)))
+            await self._agent_ready.wait()
         except (asyncio.TimeoutError, ConnectionError):
             pass
         finally:
@@ -577,12 +626,7 @@ class BearerAuth:
 async def serve(port: int, max_call_seconds: float) -> None:
     import uvicorn
 
-    speech = Speech(VoiceReference.load_default())
-    log.info("loading models")
-    started = time.monotonic()
-    await asyncio.get_running_loop().run_in_executor(None, speech.load)
-    log.info("models ready in %.1fs", time.monotonic() - started)
-    agent = CallAgent(speech, max_call_seconds)
+    agent = CallAgent(Speech(), max_call_seconds)
     server = build_server(agent)
     app = server.streamable_http_app(host="127.0.0.1")
     token = load_or_create_token()
