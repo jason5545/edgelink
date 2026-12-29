@@ -1,7 +1,7 @@
 """EdgeLink call agent: MCP server that lets an LLM agent hold a phone call.
 
 EdgeLinkMac relays the SIM call audio from the phone; this process hears the
-far end (VAD + Qwen3-ASR) and speaks in Jason's cloned voice (Breeze TTS 2).
+far end (local ASR or opt-in audio) and speaks in Jason's cloned voice (Breeze TTS 2).
 The MCP tools are turn based: listen -> decide -> say / press keys.
 
 Privacy: no audio or transcript is written to disk. Logs carry sizes and
@@ -12,6 +12,10 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
+import io
+import json
+import wave
 import logging
 import os
 import secrets
@@ -20,15 +24,34 @@ import time
 from typing import Any
 
 import numpy as np
+from mcp import types as mcp_types
 
 from .bridge import BridgeClient
-from .speech import Speech, SpeechVerificationError, agent_dir
+from .speech import Speech, SpeechVerificationError, TARGET_SPEECH_DBFS, agent_dir
 from .vad import Segmenter
 
 log = logging.getLogger("edgelink.call_agent")
 
 DEFAULT_PORT = 47823
+MAX_LISTEN_BYTES = 20 * 16_000 * 2  # 只保留最近 20 秒的未讀語音，不寫入磁碟。
 UPLINK_LEAD_IN = bytes(16_000 * 2 * 500 // 1000)  # 500 ms of silence
+
+
+def audio_response(meta: dict[str, Any], pcm: bytes) -> mcp_types.CallToolResult:
+    """只在 MCP 的音訊欄位放入語音，狀態和逐字稿不含編碼資料。"""
+    data = {**meta, "audio_s": round(len(pcm) / 32_000, 3)}
+    blocks = [mcp_types.TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
+    if pcm:
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16_000)
+            wav.writeframes(pcm)
+        blocks.append(mcp_types.AudioContent(
+            type="audio", mimeType="audio/wav", data=base64.b64encode(buffer.getvalue()).decode("ascii")
+        ))
+    return mcp_types.CallToolResult(content=blocks, structuredContent=data)
 
 
 class CallAgent:
@@ -47,6 +70,9 @@ class CallAgent:
         self.segmenter = Segmenter()
         self._raw_utterances: asyncio.Queue[tuple[str, np.ndarray]] = asyncio.Queue()
         self._heard: asyncio.Queue[str | None] = asyncio.Queue()
+        self._direct_audio = False
+        self._incoming = bytearray()
+        self._truncated = False
         self.transcript: list[dict[str, Any]] = []
         self.call_state = "idle"
         self.end_reason: str | None = None
@@ -104,7 +130,13 @@ class CallAgent:
                     self._uplink_warm = False
                     self._flush_task = asyncio.create_task(self._interrupt_playback(self.turn))
         for utterance in utterances:
-            self._raw_utterances.put_nowait((self.turn, utterance))
+            if self._direct_audio:
+                self._incoming.extend(utterance.astype("<i2", copy=False).tobytes())
+                if len(self._incoming) > MAX_LISTEN_BYTES:
+                    del self._incoming[:-MAX_LISTEN_BYTES]
+                    self._truncated = True
+            else:
+                self._raw_utterances.put_nowait((self.turn, utterance))
         if utterances or before != self.segmenter.revision or was_ready != self.segmenter.reply_ready:
             self._input_changed.set()
 
@@ -124,7 +156,7 @@ class CallAgent:
     def _may_reply(self, turn: str, revision: int) -> bool:
         return (self.turn == turn and self._agent_ready.is_set()
                 and self._heard_revision == revision == self._listened_revision
-                and not self._input_busy and self._heard.empty())
+                and not self._input_busy and self._heard.empty() and not self._incoming)
 
     async def _ready_for_output(self, turn: str, revision: int) -> bool:
         if self._flush_task is not None and not await asyncio.shield(self._flush_task):
@@ -229,6 +261,9 @@ class CallAgent:
         self._cap_task = None
         self.segmenter.reset()
         self._heard = asyncio.Queue()
+        self._direct_audio = False
+        self._incoming.clear()
+        self._truncated = False
         while not self._raw_utterances.empty():
             self._raw_utterances.get_nowait()
 
@@ -300,14 +335,16 @@ class CallAgent:
             "audio_state": self.audio_state,
             "elapsed_s": self._elapsed(),
             "far_end_speaking": self.segmenter.in_speech,
-            "pending_heard": self._heard.qsize(),
+            "listen_mode": "audio" if self._direct_audio else "text",
+            "pending_heard": self._heard.qsize() + int(bool(self._incoming)),
             "heard_revision": self._heard_revision,
             "input_busy": self._input_busy,
             "uplink_warm": self._uplink_warm,
         }
 
     async def status(self) -> dict[str, Any]:
-        result: dict[str, Any] = {"bridge_connected": self.bridge.connected.is_set(), **self.snapshot()}
+        result: dict[str, Any] = {"bridge_connected": self.bridge.connected.is_set(),
+                                  "speech_target_dbfs": TARGET_SPEECH_DBFS, **self.snapshot()}
         if self.bridge.connected.is_set():
             reply = await self.bridge.request("status")
             for key in ("connected", "callActive", "peerBackend", "agentAudio", "queuedUplinkMs",
@@ -315,7 +352,7 @@ class CallAgent:
                 result[f"mac_{key}"] = reply.get(key)
         return result
 
-    async def _start(self, op: str, **args: str) -> dict[str, Any]:
+    async def _start(self, op: str, direct_audio: bool = False, **args: str) -> dict[str, Any]:
         if self.turn or self._starting:
             return {"ok": False, "error": "call_in_progress"}
         self._starting = True
@@ -333,8 +370,11 @@ class CallAgent:
             # The socket reader can deliver an immediate failure or handoff in
             # the same read as the reply. Never resurrect a revoked turn.
             if self._turn_revision != revision:
+                if self.turn == reply["turn"] and not self._input_busy and self._heard.empty():
+                    self._direct_audio = direct_audio
                 return {"ok": self.turn == reply["turn"], **self.snapshot()}
             self._new_call(reply["turn"])
+            self._direct_audio = direct_audio
             if op == "answer":
                 self.call_state = "connecting"
             return {"ok": True, **self.snapshot()}
@@ -342,32 +382,38 @@ class CallAgent:
             self._starting = False
             self._update_model_timer()
 
-    async def dial(self, number: str) -> dict[str, Any]:
-        return await self._start("dial", number=number)
+    async def dial(self, number: str, direct_audio: bool = False) -> dict[str, Any]:
+        return await self._start("dial", direct_audio, number=number)
 
-    async def answer(self) -> dict[str, Any]:
-        return await self._start("answer")
+    async def answer(self, direct_audio: bool = False) -> dict[str, Any]:
+        return await self._start("answer", direct_audio)
 
-    async def wait_for_handoff(self, timeout_s: float) -> dict[str, Any]:
+    async def wait_for_handoff(self, timeout_s: float, direct_audio: bool = False) -> dict[str, Any]:
         self._pending_waits += 1
         self._update_model_timer()
         try:
             async with asyncio.timeout(max(0.1, min(timeout_s, 60.0))):
                 if self._models and not await self._models.prepare():
                     return {"ready": False, "error": "speech_unavailable", **self.snapshot()}
-                return await self._wait_prepared()
+                return await self._wait_prepared(direct_audio)
         except TimeoutError:
             return {"ready": self._agent_ready.is_set(), **self.snapshot()}
         finally:
             self._pending_waits -= 1
             self._update_model_timer()
 
-    async def _wait_prepared(self) -> dict[str, Any]:
+    async def _wait_prepared(self, direct_audio: bool) -> dict[str, Any]:
+        revision = self._turn_revision
+        waiting_for_person = self.turn is None
         self._waiters += 1
         try:
             if self._waiters == 1 and self.bridge.connected.is_set():
                 await self.bridge.request("waiting", ready=True)
             await self._agent_ready.wait()
+            # 僅本次由本人交接的新輪次可切換，不能把舊資料或既有通話轉給模型。
+            if (direct_audio and waiting_for_person and self.call_mode == "handoff"
+                    and self._turn_revision == revision + 1 and not self._input_busy and self._heard.empty()):
+                self._direct_audio = True
         except (asyncio.TimeoutError, ConnectionError):
             pass
         finally:
@@ -388,14 +434,23 @@ class CallAgent:
             self._drop_turn()
         return {"ok": bool(reply.get("ok")), **self.snapshot()}
 
-    async def listen(self, timeout_s: float) -> dict[str, Any]:
+    async def listen(self, timeout_s: float, *, audio: bool = False) -> dict[str, Any]:
         turn = self.turn
         if not turn:
             return {"heard": [], "error": "not_agent_turn", "timed_out": False, **self.snapshot()}
+        if audio != self._direct_audio:
+            return {"heard": [], "error": "listen_mode_mismatch", "timed_out": False, **self.snapshot()}
         deadline = time.monotonic() + max(1.0, min(timeout_s, 60.0))
         while self.turn == turn:
             # 不在辨識結束後重算靜音。若第二段已送進模型，等它回來再一起交付。
-            if not self._heard.empty() and not self._input_busy:
+            if audio and self._incoming and not self._input_busy:
+                self._listened_revision = self._heard_revision
+                pcm = bytes(self._incoming)
+                self._incoming.clear()
+                truncated, self._truncated = self._truncated, False
+                return {"_pcm": pcm, "clarification_needed": truncated,
+                        "timed_out": False, **self.snapshot()}
+            if not audio and not self._heard.empty() and not self._input_busy:
                 heard = []
                 while not self._heard.empty():
                     heard.append(self._heard.get_nowait())
@@ -454,9 +509,10 @@ class CallAgent:
                 self._drained_at = None
                 await self.bridge.send_uplink(chunk, turn)
             seconds = spoken.seconds
+            levels = getattr(spoken, "levels", [])
             log.info(
-                "said chars=%d audio_s=%.1f synth_s=%.3f takes=%d warm=%s",
-                len(text), seconds, time.monotonic() - started, spoken.attempts, self._uplink_warm,
+                "said chars=%d audio_s=%.1f synth_s=%.3f takes=%d warm=%s levels=%s",
+                len(text), seconds, time.monotonic() - started, spoken.attempts, self._uplink_warm, levels,
             )
             if wait:
                 deadline = time.monotonic() + seconds + 5
@@ -468,7 +524,7 @@ class CallAgent:
             if cancel.is_set() or self.turn != turn:
                 return self._stale(turn)
             self.transcript.append({"t": self._elapsed(), "who": "me", "text": text})
-            return {"ok": True, "audio_s": round(seconds, 1), **self.snapshot()}
+            return {"ok": True, "audio_s": round(seconds, 1), "levels": levels, **self.snapshot()}
 
     async def dtmf(self, digits: str, heard_revision: int | None = None) -> dict[str, Any]:
         turn = self.turn
@@ -495,15 +551,20 @@ class CallAgent:
 
 
 INSTRUCTIONS = """\
-Hold a phone call through Jason's phone. You hear the other side as text and
-speak in Jason's voice.
+Hold a phone call through Jason's phone. Listen to the other party and speak
+in Jason's voice.
 
-Loop: call_listen -> decide -> call_say (or call_dtmf for menus) -> call_listen.
+By default use call_listen for locally transcribed text. Only when authorized to
+send the far-end voice to an audio-capable model, set direct_audio=true at dial,
+answer or before a handoff. While listen_mode=audio use call_listen_audio.
+Listen to the actual WAV audio block. Never print base64 or guess a transcript
+if audio is unavailable. Pass heard_revision from that result. Only incoming
+speech bypasses local ASR. Outgoing speech is still verified.
 - Keep each call_say short: one or two spoken sentences in Taiwan Mandarin.
 - Write numbers the way you want them read aloud (e.g. 「一百號」, phone numbers digit by digit).
 - call_listen returns what the other side said since the last call. If
   timed_out is true and far_end_speaking is false, they are waiting for you.
-- Pass the most recent call_listen heard_revision to call_say and call_dtmf.
+- Pass the latest heard_revision from either listen tool to call_say and call_dtmf.
   On listen_again or input_busy, listen for the correction and reconsider.
   Never replay an interrupted reply blindly. If clarification_needed is
   true, a phrase was unclear. Ask them to repeat it before acting.
@@ -544,20 +605,20 @@ def build_server(agent: CallAgent):
         return await agent.status()
 
     @server.tool(description="Start an authorized, fully agent-operated call to an allowlisted number. No manual handoff is needed.")
-    async def call_dial(number: str) -> dict[str, Any]:
-        return await agent.dial(number)
+    async def call_dial(number: str, direct_audio: bool = False) -> dict[str, Any]:
+        return await agent.dial(number, direct_audio)
 
     @server.tool(description="Wait silently for Jason to hand over an ongoing call from the Mac. Never dials or answers.")
-    async def call_wait_for_handoff(timeout_s: float = 30.0) -> dict[str, Any]:
-        return await agent.wait_for_handoff(timeout_s)
+    async def call_wait_for_handoff(timeout_s: float = 30.0, direct_audio: bool = False) -> dict[str, Any]:
+        return await agent.wait_for_handoff(timeout_s, direct_audio)
 
     @server.tool(description="Stop listening and speaking and return this call to Jason without hanging up.")
     async def call_return_to_person() -> dict[str, Any]:
         return await agent.return_to_person()
 
     @server.tool(description="Answer an authorized incoming call in direct agent mode. No manual handoff is needed.")
-    async def call_answer() -> dict[str, Any]:
-        return await agent.answer()
+    async def call_answer(direct_audio: bool = False) -> dict[str, Any]:
+        return await agent.answer(direct_audio)
 
     @server.tool(
         description=(
@@ -569,8 +630,18 @@ def build_server(agent: CallAgent):
         return await agent.listen(timeout_s)
 
     @server.tool(
+        description="In authorized direct_audio mode only, return the far-end reply as a WAV audio block "
+                    "and its heard_revision. Never dials. No audio is returned in personal mode.",
+        structured_output=False,
+    )
+    async def call_listen_audio(timeout_s: float = 12.0) -> mcp_types.CallToolResult:
+        result = await agent.listen(timeout_s, audio=True)
+        pcm = result.pop("_pcm", b"")
+        return audio_response(result, pcm)
+
+    @server.tool(
         description=(
-            "Speak a short verified reply. Pass heard_revision from call_listen. If listen_again, "
+            "Speak a short verified reply. Pass heard_revision from the listen result. If listen_again, "
             "listen for corrections first. wait=true waits for the Mac audio queue to drain."
         )
     )
@@ -585,7 +656,7 @@ def build_server(agent: CallAgent):
     async def call_hangup() -> dict[str, Any]:
         return await agent.hangup()
 
-    @server.tool(description="Full transcript of the current call (memory only, never saved).")
+    @server.tool(description="Text history in memory. Direct-audio caller speech is not transcribed or retained here.")
     async def call_transcript() -> dict[str, Any]:
         return {"transcript": list(agent.transcript), **agent.snapshot()}
 
