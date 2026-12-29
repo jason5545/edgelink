@@ -676,6 +676,24 @@ Mac 與本機代理在 `agent-bridge.sock` 交換 `hello`、`register`（`handof
 全程代理通話沿用測試時間上限。切回本人通話時，系統取消計時器，之後再轉交代理也不會
 重啟原計時器。通話模式切換不會變更允許清單。
 
+#### 代理通話的收音與音量
+
+預設由 Mac 的 Qwen3-ASR 辨識對方語音，代理透過 `call_listen` 取得文字。
+經使用者授權將對方的語音交給模型時，在 `call_dial`、`call_answer` 或本人交接前的
+`call_wait_for_handoff` 指定 `direct_audio=true`。確認 `listen_mode=audio` 後使用
+`call_listen_audio`。這不會更改撥號權限、允許清單或接管範圍。
+
+- 音訊模式仍在 Mac 偵測停頓，略過對方語音的本機轉錄。工具回傳 MCP 的
+  `audio/wav` 音訊區塊（16 kHz、單聲道、PCM16），狀態欄另附 `heard_revision`。
+  若工具沒有交付可聽的音訊，不得依情境猜測對方的回答。
+- 本機服務僅暫存最近 20 秒的未讀語音，超過時標記 `clarification_needed`。
+  讀取、掛斷、斷線或切換至本人時清除。此模式不在本機逐字稿記錄對方的語音。
+  傳送後的音訊由接收端及模型服務處理，可能留在對話紀錄中。
+- 兩種模式都只調整代理發話的音量。每句取 20 ms 音框，略過靜音和底噪後，
+  以有聲部分的 RMS −19 dBFS 為目標。整句共用一個增益，最多提高 12 dB，
+  取樣峰值上限 −2 dBFS。Qwen 回驗實際送出的 PCM，冷啟動用的前置靜音另外加入。
+  `call_say` 的 `levels` 只反映 Mac 上行訊號，不能當成對方接收到的音量。
+
 #### 即時代理通話的中止與回驗
 
 - 對方停頓 400 ms 時先開始辨識。回傳 `call_listen` 結果時一併提供 `heard_revision`。

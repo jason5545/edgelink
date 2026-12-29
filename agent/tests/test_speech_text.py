@@ -49,8 +49,7 @@ def test_bad_retries_never_send_even_the_first_verified_sentence(monkeypatch):
 
     speech = object.__new__(module.Speech)
     speech._render = Mock(return_value=[1])
-    monkeypatch.setattr(module, "resample_24k_to_16k", lambda _: [1])
-    monkeypatch.setattr(module, "float_to_pcm16", lambda _: b"fixture")
+    monkeypatch.setattr(module, "resample_24k_to_16k", lambda _: [0.1, -0.1] * 800)
     for want, wrong in [
         ("我要訂兩份炒飯。", "我要訂三份炒飯。"), ("炒青菜一份。", "炒青椒一份。"),
         ("麻煩不要加辣。", "麻煩要加辣。"), ("七點前送到。", "六點前送到。"),
@@ -79,3 +78,54 @@ def test_synthesis_cancellation_stops_at_next_chunk():
 
     speech._tts_stream = chunks
     assert speech._render("測試", True, cancel) is None
+
+
+def test_uplink_one_gain_per_sentence_excludes_pauses_and_preserves_length():
+    import numpy as np
+    from edgelink_call_agent.speech import normalize_uplink, TARGET_SPEECH_DBFS
+    samples = np.array([.02, -.02, .03, -.03] * 800, dtype=np.float32)
+    for scale in (1.2, 2.0, 10.0):
+        src = np.pad(samples * scale, (640, 16000))
+        pcm, levels = normalize_uplink(src)
+        out = np.frombuffer(pcm, dtype='<i2').astype(np.float64) / 32768
+        assert len(out) == len(src)
+        assert not out[:640].any() and not out[-16000:].any()
+        actual = out[640:-16000]
+        assert abs(10 * np.log10((actual**2).mean()) - TARGET_SPEECH_DBFS) < .01
+        assert abs(actual[2] / actual[0] - 1.5) < .002
+        assert levels["output_dbfs"] == TARGET_SPEECH_DBFS
+
+
+def test_uplink_refuses_noise_and_bounds_boost_and_peaks():
+    import numpy as np
+    from edgelink_call_agent.speech import normalize_uplink, PEAK_LIMIT_DBFS, MAX_BOOST_DB
+    for bad in ([], np.zeros(1600), np.full(1600,.00001), np.full(1600,np.nan),
+                np.full(1600,np.inf), np.ones((1200,2)), [1]*30):
+        assert normalize_uplink(bad) is None
+    quiet = np.array([.003,-.003]*1600, dtype=np.float32)
+    _, levels = normalize_uplink(quiet)
+    assert levels["gain_db"] == MAX_BOOST_DB
+    # 尾段不足一個音框也要檢查峰值。
+    pcm, levels = normalize_uplink(np.append(quiet*10, -1.15))
+    assert levels["peak_dbfs"] == PEAK_LIMIT_DBFS
+    assert np.abs(np.frombuffer(pcm,dtype="<i2").astype(float)/32768).max() <= 10**(PEAK_LIMIT_DBFS/20)
+
+
+def test_verification_uses_the_exact_level_adjusted_pcm(monkeypatch):
+    from threading import Event
+    from edgelink_call_agent import speech as m
+    import numpy as np
+    speech = object.__new__(m.Speech)
+    samples = np.array([.04,-.04]*1600,dtype=np.float32)
+    monkeypatch.setattr(speech, "_render", lambda *a,**kw:samples)
+    monkeypatch.setattr(m, "resample_24k_to_16k", lambda a:a)
+    received=[]
+    def transcript(x,_):
+        received.append(x)
+        return "查詢帳單。"
+    monkeypatch.setattr(speech,"_transcribe_sync",transcript)
+    sent=[]
+    result=speech._speak_sync("查詢帳單。",sent.append,Event())
+    assert len(sent)==len(received)==len(result.levels)==1
+    assert result.levels[0]["gain_db"] > 0
+    np.testing.assert_array_equal(received[0],np.frombuffer(sent[0],dtype="<i2")/32768.)

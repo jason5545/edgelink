@@ -16,12 +16,13 @@ import asyncio
 import concurrent.futures
 import gc
 import logging
+import math
 import os
 import re
 import threading
 import time
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import numpy as np
@@ -41,6 +42,12 @@ TTS_INSTRUCT = (
 ASR_CONTEXT = "這是一通打到台灣的電話，對方說台灣華語。"
 TTS_CFG = 3
 MAX_TAKES = 3
+
+# 16 kHz 上行數位訊號的目標。手機錄音含電信端與裝置的增益，不能直接套用錄音的音量。
+TARGET_SPEECH_DBFS = -19.0
+MAX_BOOST_DB = 12.0
+PEAK_LIMIT_DBFS = -2.0
+LEVEL_FRAME_SAMPLES = 320  # 20 ms
 _PUNCT = set("，。！？、；：,.!?;: 「」『』（）()…—-~～\n\t")
 # ASR writes simplified forms; Taiwan text uses some characters OpenCC maps
 # differently. Fold the ones that show up on the phone.
@@ -51,7 +58,7 @@ _FOLD = str.maketrans({"賬": "帳", "账": "帳", "帐": "帳", "裏": "裡", "
 class SpeakResult:
     seconds: float = 0.0
     attempts: int = 0
-    worst_cer: float = 0.0
+    levels: list[dict[str, float]] = field(default_factory=list)
 
 
 def is_prompt_echo(text: str) -> bool:
@@ -181,6 +188,43 @@ def resample_24k_to_16k(audio: np.ndarray) -> np.ndarray:
     return resample_poly(audio, 2, 3).astype(np.float32)
 
 
+def normalize_uplink(audio: np.ndarray) -> tuple[bytes, dict[str, float]] | None:
+    """依每句有聲部分的均方根音量調整，整句共用一個增益，保留停頓和語調。"""
+    samples = np.asarray(audio, dtype=np.float32)
+    if samples.ndim != 1 or samples.size < LEVEL_FRAME_SAMPLES * 3 or not np.isfinite(samples).all():
+        return None
+    peak = float(np.max(np.abs(samples)))
+    if peak == 0.0:
+        return None
+
+    # 以 20 ms 為單位估算。忽略靜音、底噪與尾端補零，避免長停頓造成音量暴增。
+    size = LEVEL_FRAME_SAMPLES
+    padded = np.pad(samples, (0, -len(samples) % size)).reshape(-1, size)
+    energy = np.einsum("ij,ij->i", padded, padded, dtype=np.float64)
+    counts = np.full(len(padded), size)
+    counts[-1] = len(samples) % size or size
+    power = energy / counts
+    # 最後一格可能只剩一個尖峰，不能用它決定整句的活動門檻。
+    audible = power[(counts == size) & (power >= 10 ** (-55 / 10))]
+    if len(audible) < 3:
+        return None
+    gate = max(10 ** (-55 / 10), float(np.percentile(audible, 95)) * 10 ** (-25 / 10))
+    active = power >= gate
+    if counts[active].sum() < 3 * size:
+        return None
+
+    level = 10 * math.log10(float(energy[active].sum() / counts[active].sum()))
+    peak_db = 20 * math.log10(peak)
+    gain = min(TARGET_SPEECH_DBFS - level, MAX_BOOST_DB, PEAK_LIMIT_DBFS - peak_db)
+    pcm = float_to_pcm16(samples * (10 ** (gain / 20)))
+    return pcm, {
+        "input_dbfs": round(level, 2),
+        "gain_db": round(gain, 2),
+        "output_dbfs": round(level + gain, 2),
+        "peak_dbfs": round(peak_db + gain, 2),
+    }
+
+
 class Speech:
     def __init__(self, voice: VoiceReference | None = None) -> None:
         self._voice = voice
@@ -292,10 +336,11 @@ class Speech:
                 return result
             if take is None:
                 raise SpeechVerificationError()
-            audio16, attempts = take
-            result.seconds += len(audio16) / 16_000
+            pcm, attempts, levels = take
+            result.seconds += len(pcm) / 32_000
             result.attempts += attempts
-            verified.append(float_to_pcm16(audio16))
+            result.levels.append(levels)
+            verified.append(pcm)
         if not verified:
             raise SpeechVerificationError()
         for pcm in verified:
@@ -319,9 +364,14 @@ class Speech:
             audio16 = resample_24k_to_16k(audio)
             if len(audio16) / 16_000 > max_seconds_for(sentence):
                 continue
-            heard = self._transcribe_sync(audio16, None)
+            normalized = normalize_uplink(audio16)
+            if normalized is None:
+                continue
+            pcm, levels = normalized
+            # 回驗與送往手機共用同一份 PCM，前置靜音由傳輸層另行處理。
+            heard = self._transcribe_sync(np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0, None)
             if _normalize(heard) == expected:
-                return audio16, attempt
+                return pcm, attempt, levels
         return None
 
     def _render(self, text: str, directed: bool, cancel: threading.Event) -> np.ndarray | None:
